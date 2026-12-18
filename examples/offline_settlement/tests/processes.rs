@@ -366,6 +366,89 @@ fn an_isolated_payment_from_an_ordinary_account_is_refused() {
 }
 
 #[test]
+fn delta_bundles_stay_the_same_size_once_payments_settle() {
+    // Alice pays Bob five times. After each payment the witnesses'
+    // confirmations go back to Alice, who records the settlement; her
+    // next delta bundle then starts at that settled block, so from the
+    // second payment on every bundle has the same size.
+    let world = World::new();
+    let alice = world.device("alice");
+    let bob = world.device("bob");
+    world.open("alice", &alice, Some(100 * ARX));
+    world.open("bob", &bob, None);
+
+    let mut sizes = Vec::new();
+    for round in 0..5 {
+        let out = world.path(&format!("delta-{round}"));
+        ok(&[
+            "pay",
+            "--data",
+            &world.path("alice"),
+            "--network",
+            &world.network,
+            "--to",
+            &bob,
+            "--amount",
+            &ARX.to_string(),
+            "--out",
+            &out,
+            "--bundle",
+            "delta",
+        ]);
+        let bundle = PathBuf::from(&out);
+        let (confirmations, reasons) = world.confirm(&bundle, &format!("delta-{round}"));
+        assert_eq!(confirmations.len(), 3, "{reasons:?}");
+        world.receive("bob", &bundle, &confirmations);
+        let mut args = vec![
+            "settle".to_string(),
+            "--data".into(),
+            world.path("alice"),
+            "--network".into(),
+            world.network.clone(),
+            "--in".into(),
+            out.clone(),
+        ];
+        for confirmation in &confirmations {
+            args.push("--confirmation".into());
+            args.push(confirmation.clone());
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        ok(&args);
+        sizes.push(std::fs::metadata(&bundle).unwrap().len());
+    }
+
+    assert_eq!(world.balance("bob"), 5 * ARX);
+    assert_eq!(world.balance("alice"), 95 * ARX);
+    assert!(sizes[1..].iter().all(|size| *size == sizes[1]), "{sizes:?}");
+}
+
+#[test]
+fn settle_refuses_a_payment_from_another_device() {
+    let world = World::new();
+    let alice = world.device("alice");
+    let bob = world.device("bob");
+    world.open("alice", &alice, Some(100 * ARX));
+    world.open("bob", &bob, None);
+    let bundle = world.pay("alice", &bob, ARX, "alice-to-bob");
+    let (confirmations, _) = world.confirm(&bundle, "first");
+    let mut args = vec![
+        "settle".to_string(),
+        "--data".into(),
+        world.path("bob"),
+        "--network".into(),
+        world.network.clone(),
+        "--in".into(),
+        bundle.to_string_lossy().to_string(),
+    ];
+    for confirmation in &confirmations {
+        args.push("--confirmation".into());
+        args.push(confirmation.clone());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert!(refused(&args).contains("not from this device"));
+}
+
+#[test]
 fn a_balance_without_a_certificate_is_refused() {
     // A device is handed a certificate made out to another account.
     let world = World::new();
