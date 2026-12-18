@@ -28,6 +28,19 @@
 //! offline_settlement balance  --data DIR --network NET
 //! ```
 //!
+//! Passing on what a device has learned, so that a double spend seen
+//! by one witness freezes the account everywhere:
+//!
+//! ```text
+//! offline_settlement proofs   --data DIR --network NET --out PROOFS
+//! offline_settlement ingest   --data DIR --network NET --in BUNDLE_OR_PROOFS
+//! offline_settlement attest   --data WITNESS --network NET --in BUNDLE --synced UNIX [--now UNIX] --out ATTESTATION
+//! ```
+//!
+//! `proofs` and `ingest` print one line per frozen account:
+//! `frozen ACCOUNT NONCE`. `attest` is a witness's signed statement of
+//! when it last synced with a quorum (see [`attest`]).
+//!
 //! A reserve, for paying where no witness is in reach, is a second
 //! device funded by an ordinary payment and then certified:
 //!
@@ -43,15 +56,18 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use arxia_core::ArxiaError;
 use arxia_finality::witness::{receive_final, Witness, WitnessRoster};
 use arxia_lattice::bundle::{decode, encode, Frame};
 use arxia_lattice::witness::WitnessConfirmation;
 use arxia_lattice::{
-    BlockType, DurableWallet, IssuanceCertificate, IssuancePolicy, ReserveCertificate, WalletConfig,
+    BlockType, DurableWallet, EquivocationProof, IssuanceCertificate, IssuancePolicy,
+    ReserveCertificate, WalletConfig,
 };
 use arxia_storage_redb::RedbStorage;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
@@ -276,6 +292,19 @@ fn witness(flags: &Flags) -> Outcome<()> {
     let (mut wallet, _network) = device(flags)?;
     let frames = decode(&fs::read(flags.one("in")?)?)?;
     let (payment, _confirmations) = wallet.ingest_bundle(&frames)?;
+    // The ledger accepts again a block it already holds, even at a
+    // frozen position. A witness must not sign it again: once it holds
+    // the proof, every confirmation for that position is void.
+    if let Some(proof) = wallet.wallet().ledger().equivocation_for(&payment.account) {
+        if payment.nonce >= proof.nonce() {
+            return Err(format!(
+                "account {} is frozen from position {} by an equivocation proof",
+                payment.account,
+                proof.nonce()
+            )
+            .into());
+        }
+    }
     // Confirming stores the payment in the witness's own ledger first;
     // a different block for the same account position is refused.
     let confirmation = Witness::new(wallet).confirm(&payment)?;
@@ -401,6 +430,121 @@ fn balance(flags: &Flags) -> Outcome<()> {
     Ok(())
 }
 
+/// The equivocation proofs this device holds, two frames each.
+fn proof_frames(wallet: &Device) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    for proof in wallet.wallet().ledger().equivocations() {
+        let (first, second) = proof.blocks();
+        frames.push(Frame::EquivocationBlock(first.clone()));
+        frames.push(Frame::EquivocationBlock(second.clone()));
+    }
+    frames
+}
+
+fn print_frozen(wallet: &Device) {
+    for proof in wallet.wallet().ledger().equivocations() {
+        println!("frozen {} {}", proof.account(), proof.nonce());
+    }
+}
+
+/// Write the equivocation proofs this device holds, for other nodes.
+fn proofs(flags: &Flags) -> Outcome<()> {
+    let (wallet, _network) = device(flags)?;
+    fs::write(flags.one("out")?, encode(&proof_frames(&wallet))?)?;
+    print_frozen(&wallet);
+    Ok(())
+}
+
+/// Take in what another node passed on: equivocation proofs, and/or a
+/// payment bundle it accepted. Nothing is confirmed or credited.
+///
+/// A payment that conflicts with a block this device holds is not an
+/// error here: the device keeps the pair as a proof and freezes the
+/// account, which is what passing the bundle on is for. Proofs are
+/// taken in first, so a payment from an account they freeze is
+/// refused rather than stored.
+fn ingest(flags: &Flags) -> Outcome<()> {
+    let (mut wallet, _network) = device(flags)?;
+    let frames = decode(&fs::read(flags.one("in")?)?)?;
+    let (proof_blocks, rest): (Vec<Frame>, Vec<Frame>) = frames
+        .into_iter()
+        .partition(|frame| matches!(frame, Frame::EquivocationBlock(_)));
+    let proof_blocks: Vec<_> = proof_blocks
+        .into_iter()
+        .filter_map(|frame| match frame {
+            Frame::EquivocationBlock(block) => Some(block),
+            _ => None,
+        })
+        .collect();
+    if !proof_blocks.len().is_multiple_of(2) {
+        return Err("equivocation blocks come in pairs".into());
+    }
+    for pair in proof_blocks.chunks_exact(2) {
+        let proof = EquivocationProof::new(pair[0].clone(), pair[1].clone())?;
+        wallet.ingest_equivocation(&proof)?;
+    }
+    if rest.iter().any(|frame| matches!(frame, Frame::Payment(_))) {
+        let outcome = wallet
+            .ingest_bundle(&rest)
+            .and_then(|(payment, _confirmations)| wallet.ingest(&payment));
+        match outcome {
+            Ok(()) => println!("accepted"),
+            Err(error @ (ArxiaError::NonceConflict { .. } | ArxiaError::Equivocation { .. })) => {
+                println!("refused: {error}");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    print_frozen(&wallet);
+    Ok(())
+}
+
+/// Domain prefix of a freshness attestation. This is a convention of
+/// the Reticulum adapter, not one of Arxia's settlement rules.
+const FRESHNESS_DOMAIN: &[u8] = b"arxia-rns-freshness-v1";
+
+/// A witness's signed statement that, when it confirmed the payment in
+/// `--in`, it had last synced with a quorum of the roster at
+/// `--synced` (Unix seconds, 0 for never). A receiver can then give no
+/// weight to a confirmation from a witness that was cut off.
+///
+/// Signed message: domain, witness key (32), block hash (32), synced
+/// (4, big-endian), issued (4, big-endian). Output: synced, issued,
+/// signature: 72 bytes. Prints `ACCOUNT NONCE HASH` of the payment.
+fn attest(flags: &Flags) -> Outcome<()> {
+    let (wallet, _network) = device(flags)?;
+    let frames = decode(&fs::read(flags.one("in")?)?)?;
+    let payment = frames
+        .iter()
+        .find_map(|frame| match frame {
+            Frame::Payment(block) => Some(block),
+            _ => None,
+        })
+        .ok_or("the bundle holds no payment")?;
+    let synced: u32 = flags.one("synced")?.parse()?;
+    let issued: u32 = match flags.optional("now")? {
+        Some(now) => now.parse()?,
+        None => SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_secs()
+            .try_into()?,
+    };
+    let hash = key_from_hex(&payment.hash)?;
+    let key = SigningKey::from_bytes(&wallet.wallet().seed());
+    let mut message = FRESHNESS_DOMAIN.to_vec();
+    message.extend_from_slice(&key.verifying_key().to_bytes());
+    message.extend_from_slice(&hash);
+    message.extend_from_slice(&synced.to_be_bytes());
+    message.extend_from_slice(&issued.to_be_bytes());
+    let mut out = Vec::with_capacity(72);
+    out.extend_from_slice(&synced.to_be_bytes());
+    out.extend_from_slice(&issued.to_be_bytes());
+    out.extend_from_slice(&key.sign(&message).to_bytes());
+    fs::write(flags.one("out")?, out)?;
+    println!("{} {} {}", payment.account, payment.nonce, payment.hash);
+    Ok(())
+}
+
 /// Dispatch one command line.
 pub fn run(args: &[String]) -> Outcome<()> {
     let (command, rest) = args.split_first().ok_or("a command is required")?;
@@ -418,6 +562,9 @@ pub fn run(args: &[String]) -> Outcome<()> {
         "receive" => receive(&flags),
         "settle" => settle(&flags),
         "balance" => balance(&flags),
+        "proofs" => proofs(&flags),
+        "ingest" => ingest(&flags),
+        "attest" => attest(&flags),
         other => Err(format!("unknown command '{other}'").into()),
     }
 }

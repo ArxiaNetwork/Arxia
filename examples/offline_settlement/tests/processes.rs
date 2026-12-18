@@ -476,3 +476,210 @@ fn malformed_command_lines_are_reported_not_crashed() {
     assert!(refused(&["init", "data"]).contains("--flag"));
     assert!(refused(&["init", "--data"]).contains("needs a value"));
 }
+
+/// Run `witness` on one device for a bundle; the reason if it refused.
+fn witness_on(world: &World, data: &str, bundle: &Path, out: &str) -> Result<(), String> {
+    let output = run(&[
+        "witness",
+        "--data",
+        data,
+        "--network",
+        &world.network,
+        "--in",
+        &bundle.to_string_lossy(),
+        "--out",
+        &world.path(out),
+    ]);
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+#[test]
+fn a_double_spend_seen_by_one_witness_freezes_the_account_everywhere() {
+    // Alice pays Bob, then pays Dave from a restored copy. The roster
+    // witnesses refuse the second payment and keep a proof. A ledger
+    // that saw neither payment would confirm the second one; once it
+    // takes in the proof it refuses it.
+    let world = World::new();
+    let alice = world.device("alice");
+    let bob = world.device("bob");
+    let dave = world.device("dave");
+    world.open("alice", &alice, Some(100 * ARX));
+    world.open("bob", &bob, None);
+    world.open("dave", &dave, None);
+    std::fs::create_dir_all(world.path("alice-copy")).unwrap();
+    std::fs::copy(
+        Path::new(&world.path("alice")).join("wallet.redb"),
+        Path::new(&world.path("alice-copy")).join("wallet.redb"),
+    )
+    .unwrap();
+    for name in ["outsider", "cut-off"] {
+        let key = world.device(name);
+        world.open(name, &key, None);
+    }
+
+    let to_bob = world.pay("alice", &bob, 80 * ARX, "alice-to-bob");
+    let (confirmations, _) = world.confirm(&to_bob, "first");
+    world.receive("bob", &to_bob, &confirmations);
+    let to_dave = world.pay("alice-copy", &dave, 80 * ARX, "alice-to-dave");
+    let (confirmations, _) = world.confirm(&to_dave, "second");
+    assert!(confirmations.is_empty());
+
+    // A witness that refused holds the proof and passes it on.
+    let proofs = world.path("proofs");
+    let frozen = ok(&[
+        "proofs",
+        "--data",
+        &world.witnesses[0],
+        "--network",
+        &world.network,
+        "--out",
+        &proofs,
+    ]);
+    assert_eq!(frozen, format!("frozen {alice} 2"));
+    assert_eq!(std::fs::read(&proofs).unwrap().len(), 2 * (2 + 193));
+
+    // A cut-off ledger confirms the double spend: it has seen nothing
+    // else. The outsider takes in the proof first and refuses it.
+    assert!(witness_on(&world, &world.path("cut-off"), &to_dave, "cut-off.conf").is_ok());
+    let printed = ok(&[
+        "ingest",
+        "--data",
+        &world.path("outsider"),
+        "--network",
+        &world.network,
+        "--in",
+        &proofs,
+    ]);
+    assert_eq!(printed, format!("frozen {alice} 2"));
+    let reason =
+        witness_on(&world, &world.path("outsider"), &to_dave, "outsider.conf").unwrap_err();
+    assert!(reason.contains("frozen"), "{reason}");
+
+    // When the cut-off ledger later takes in the honest payment it
+    // finds the conflict itself, keeps the proof, and freezes Alice.
+    let printed = ok(&[
+        "ingest",
+        "--data",
+        &world.path("cut-off"),
+        "--network",
+        &world.network,
+        "--in",
+        &to_bob.to_string_lossy(),
+    ]);
+    assert!(printed.starts_with("refused: nonce conflict"), "{printed}");
+    assert!(printed.ends_with(&format!("frozen {alice} 2")), "{printed}");
+    // It holds the double spend itself, but no longer signs it.
+    let reason = witness_on(&world, &world.path("cut-off"), &to_dave, "again.conf").unwrap_err();
+    assert!(reason.contains("frozen"), "{reason}");
+    // Nor the honest payment: every confirmation for that position is void.
+    let reason = witness_on(&world, &world.path("cut-off"), &to_bob, "honest.conf").unwrap_err();
+    assert!(
+        reason.contains("frozen") || reason.contains("nonce conflict"),
+        "{reason}"
+    );
+
+    // Bob's payment was received before the proof: it stays credited
+    // after he takes the proof in, and Dave is refused.
+    ok(&[
+        "ingest",
+        "--data",
+        &world.path("bob"),
+        "--network",
+        &world.network,
+        "--in",
+        &proofs,
+    ]);
+    assert_eq!(world.balance("bob"), 80 * ARX);
+    ok(&[
+        "ingest",
+        "--data",
+        &world.path("dave"),
+        "--network",
+        &world.network,
+        "--in",
+        &proofs,
+    ]);
+    let cut_off_conf = world.path("cut-off.conf");
+    world.receive_refused("dave", &to_dave, &[cut_off_conf]);
+    assert_eq!(world.balance("dave"), 0);
+}
+
+#[test]
+fn an_ingested_payment_is_stored_but_not_credited() {
+    let world = World::new();
+    let alice = world.device("alice");
+    let bob = world.device("bob");
+    world.open("alice", &alice, Some(100 * ARX));
+    world.open("bob", &bob, None);
+    let to_bob = world.pay("alice", &bob, 30 * ARX, "alice-to-bob");
+    let witness = &world.witnesses[0];
+    let args = [
+        "ingest",
+        "--data",
+        witness,
+        "--network",
+        &world.network,
+        "--in",
+    ];
+    let bundle = to_bob.to_string_lossy().to_string();
+    let mut first = args.to_vec();
+    first.push(&bundle);
+    assert_eq!(ok(&first), "accepted");
+    // The same payment again is harmless, and the witness still
+    // confirms it when asked.
+    assert_eq!(ok(&first), "accepted");
+    assert!(witness_on(&world, witness, &to_bob, "conf").is_ok());
+    assert_eq!(world.balance("bob"), 0);
+}
+
+#[test]
+fn an_attestation_is_signed_by_the_witness_key() {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let world = World::new();
+    let alice = world.device("alice");
+    let bob = world.device("bob");
+    world.open("alice", &alice, Some(100 * ARX));
+    world.open("bob", &bob, None);
+    let to_bob = world.pay("alice", &bob, 10 * ARX, "alice-to-bob");
+    let witness = &world.witnesses[0];
+    let witness_key = ok(&["init", "--data", witness]);
+    let out = world.path("attestation");
+    let printed = ok(&[
+        "attest",
+        "--data",
+        witness,
+        "--network",
+        &world.network,
+        "--in",
+        &to_bob.to_string_lossy(),
+        "--synced",
+        "1700000000",
+        "--now",
+        "1700000600",
+        "--out",
+        &out,
+    ]);
+    let fields: Vec<&str> = printed.split(' ').collect();
+    assert_eq!(fields[..2], [alice.as_str(), "2"]);
+    let attestation = std::fs::read(&out).unwrap();
+    assert_eq!(attestation.len(), 72);
+    assert_eq!(attestation[..4], 1_700_000_000u32.to_be_bytes());
+    assert_eq!(attestation[4..8], 1_700_000_600u32.to_be_bytes());
+
+    let key: [u8; 32] = hex::decode(&witness_key).unwrap().try_into().unwrap();
+    let mut message = b"arxia-rns-freshness-v1".to_vec();
+    message.extend_from_slice(&key);
+    message.extend_from_slice(&hex::decode(fields[2]).unwrap());
+    message.extend_from_slice(&attestation[..8]);
+    let signature = Signature::from_slice(&attestation[8..]).unwrap();
+    let key = VerifyingKey::from_bytes(&key).unwrap();
+    assert!(key.verify(&message, &signature).is_ok());
+    // Any change to the stated sync time breaks the signature.
+    let at = message.len() - 8;
+    message[at] ^= 1;
+    assert!(key.verify(&message, &signature).is_err());
+}
