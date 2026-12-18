@@ -21,9 +21,10 @@
 //! offline_settlement network  --issuers AUTH/issuers.json --witness KEY:WEIGHT... --out NET
 //! offline_settlement certify  --dir AUTH --account KEY --amount N --out CERT
 //! offline_settlement open     --data DIR --network NET [--certificate CERT]
-//! offline_settlement pay      --data DIR --network NET --to KEY --amount N --out BUNDLE
+//! offline_settlement pay      --data DIR --network NET --to KEY --amount N --out BUNDLE [--bundle full|delta]
 //! offline_settlement witness  --data DIR --network NET --in BUNDLE --out CONFIRMATION
 //! offline_settlement receive  --data DIR --network NET --in BUNDLE [--confirmation FILE]...
+//! offline_settlement settle   --data DIR --network NET --in BUNDLE --confirmation FILE...
 //! offline_settlement balance  --data DIR --network NET
 //! ```
 //!
@@ -258,7 +259,14 @@ fn pay(flags: &Flags) -> Outcome<()> {
     let (mut wallet, _network) = device(flags)?;
     // The payment is on storage before the bundle is written.
     let payment = wallet.send(flags.one("to")?, flags.amount()?)?;
-    let bundle = wallet.payment_bundle(&payment)?;
+    // `full` carries the whole history; `delta` starts at this device's
+    // last settled block (see `settle`), so its size follows recent
+    // activity rather than the age of the account.
+    let bundle = match flags.optional("bundle")? {
+        None | Some("full") => wallet.payment_bundle(&payment)?,
+        Some("delta") => wallet.delta_bundle(&payment),
+        Some(other) => return Err(format!("unknown bundle kind '{other}'").into()),
+    };
     fs::write(flags.one("out")?, encode(&bundle)?)?;
     println!("{}", wallet.balance());
     Ok(())
@@ -365,6 +373,28 @@ fn receive(flags: &Flags) -> Outcome<()> {
     Ok(())
 }
 
+/// Record that this device's own payment was settled: the payment from
+/// the bundle it sent, with the confirmations the witnesses returned.
+/// The next `pay --bundle delta` starts from it.
+fn settle(flags: &Flags) -> Outcome<()> {
+    let (mut wallet, _network) = device(flags)?;
+    let payment = decode(&fs::read(flags.one("in")?)?)?
+        .into_iter()
+        .find_map(|frame| match frame {
+            Frame::Payment(block) => Some(block),
+            _ => None,
+        })
+        .ok_or("the bundle holds no payment")?;
+    if payment.account != wallet.id() {
+        return Err("the payment is not from this device".into());
+    }
+    // Verified against the roster: kept only if the confirmations of
+    // this exact block hold more than two thirds of the weight.
+    wallet.ingest_settlement(&payment, &confirmation_files(flags)?)?;
+    println!("{}", wallet.balance());
+    Ok(())
+}
+
 fn balance(flags: &Flags) -> Outcome<()> {
     let (wallet, _network) = device(flags)?;
     println!("{}", wallet.balance());
@@ -386,6 +416,7 @@ pub fn run(args: &[String]) -> Outcome<()> {
         "request" => request(&flags),
         "reserve" => reserve(&flags),
         "receive" => receive(&flags),
+        "settle" => settle(&flags),
         "balance" => balance(&flags),
         other => Err(format!("unknown command '{other}'").into()),
     }
