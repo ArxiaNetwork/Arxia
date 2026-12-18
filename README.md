@@ -87,7 +87,10 @@ processes.
   across a link in packets of at most one MTU.
 - `examples/offline_settlement`: two payments in a row settled between
   separate processes that exchange only files of frames, with witnesses, and
-  a reserve paying a receiver with no witness in reach.
+  a reserve paying a receiver with no witness in reach. `pay --bundle delta`
+  sends only the blocks after the payer's last settled block, so bundles stay
+  the same size from one payment to the next; the payer records each settled
+  payment with `settle`, giving it the confirmations the witnesses returned.
 - Signed relay receipts and relay reputation scoring.
 - A flash storage layer that survives power loss by design, proven by a
   fault injection suite that cuts power at every write boundary
