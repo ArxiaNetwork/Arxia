@@ -724,6 +724,13 @@ pub enum StorageFault {
     /// written from: wrong length, or content the decoder refuses.
     #[error("a stored record could not be decoded")]
     RecordUndecodable,
+    /// The signing seed is sealed under a passphrase and none was given.
+    #[error("the signing seed is encrypted; a passphrase is required")]
+    SeedLocked,
+    /// The passphrase does not open the sealed signing seed, or the
+    /// record was altered.
+    #[error("the passphrase does not open the signing seed")]
+    SeedPassphrase,
 
     /// A write failed after the in-memory state had advanced. The
     /// holder of the store must reopen it from storage before doing

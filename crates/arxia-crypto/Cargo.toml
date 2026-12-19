@@ -16,6 +16,7 @@ arxia-core = { path = "../arxia-core", default-features = false }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 blake3 = { version = "1.8", default-features = false }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 rand = { version = "0.10.2", optional = true }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
 

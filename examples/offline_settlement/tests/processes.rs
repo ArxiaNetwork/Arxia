@@ -628,10 +628,10 @@ fn an_ingested_payment_is_stored_but_not_credited() {
     let bundle = to_bob.to_string_lossy().to_string();
     let mut first = args.to_vec();
     first.push(&bundle);
-    assert_eq!(ok(&first), "accepted");
+    assert!(ok(&first).starts_with(&format!("accepted {alice} 2 ")));
     // The same payment again is harmless, and the witness still
     // confirms it when asked.
-    assert_eq!(ok(&first), "accepted");
+    assert!(ok(&first).starts_with(&format!("accepted {alice} 2 ")));
     assert!(witness_on(&world, witness, &to_bob, "conf").is_ok());
     assert_eq!(world.balance("bob"), 0);
 }
@@ -682,4 +682,119 @@ fn an_attestation_is_signed_by_the_witness_key() {
     let at = message.len() - 8;
     message[at] ^= 1;
     assert!(key.verify(&message, &signature).is_err());
+}
+
+#[test]
+fn a_device_restored_from_its_seed_rebuilds_from_the_latest_bundle() {
+    // The restored device has the key but no history. A witness hands
+    // it the latest payment it holds from the account, with its
+    // confirmations; from that the device knows its position and
+    // balance, and its next payment follows on.
+    let world = World::new();
+    let seed = "11".repeat(32);
+    let alice = ok(&["init", "--data", &world.path("alice"), "--seed", &seed]);
+    let bob = world.device("bob");
+    world.open("alice", &alice, Some(100 * ARX));
+    world.open("bob", &bob, None);
+    let mut last = (PathBuf::new(), Vec::new());
+    for index in 0..3 {
+        let bundle = world.pay("alice", &bob, ARX, &format!("p{index}"));
+        let (confirmations, _) = world.confirm(&bundle, &format!("c{index}"));
+        world.receive("bob", &bundle, &confirmations);
+        last = (bundle, confirmations);
+    }
+    assert_eq!(world.balance("alice"), 97 * ARX);
+
+    let restored = ok(&["init", "--data", &world.path("restored"), "--seed", &seed]);
+    assert_eq!(restored, alice);
+    assert_eq!(world.balance("restored"), 0);
+    let mut bundle = std::fs::read(&last.0).unwrap();
+    for confirmation in &last.1 {
+        bundle.extend(std::fs::read(confirmation).unwrap());
+    }
+    let latest = world.path("latest");
+    std::fs::write(&latest, bundle).unwrap();
+    let printed = ok(&[
+        "ingest",
+        "--data",
+        &world.path("restored"),
+        "--network",
+        &world.network,
+        "--in",
+        &latest,
+    ]);
+    assert!(
+        printed.starts_with(&format!("accepted {alice} 4 ")),
+        "{printed}"
+    );
+    assert_eq!(world.balance("restored"), 97 * ARX);
+
+    // Its next payment is the account's position 5: witnesses confirm
+    // it and Bob is paid.
+    let next = world.pay("restored", &bob, 5 * ARX, "after-restore");
+    let (confirmations, reasons) = world.confirm(&next, "after-restore");
+    assert!(reasons.is_empty(), "{reasons:?}");
+    world.receive("bob", &next, &confirmations);
+    assert_eq!(world.balance("bob"), 8 * ARX);
+}
+
+fn with_passphrase(args: &[&str], passphrase_file: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_offline_settlement"));
+    command.args(args).env("ARXIA_KDF_MEMORY_KIB", "64");
+    match passphrase_file {
+        Some(file) => command.env("ARXIA_PASSPHRASE_FILE", file),
+        None => command.env_remove("ARXIA_PASSPHRASE_FILE"),
+    };
+    command.output().expect("the example binary runs")
+}
+
+#[test]
+fn a_sealed_seed_needs_its_passphrase() {
+    let world = World::new();
+    let right = world.path("right");
+    let wrong = world.path("wrong");
+    std::fs::write(&right, "correct horse battery\n").unwrap();
+    std::fs::write(&wrong, "incorrect horse\n").unwrap();
+    let seed_hex = "5a".repeat(32);
+    let seed = hex::decode(&seed_hex).unwrap();
+    let data = world.path("sealed");
+
+    let output = with_passphrase(
+        &["init", "--data", &data, "--seed", &seed_hex],
+        Some(&right),
+    );
+    assert!(output.status.success());
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // The seed is nowhere on disk in clear.
+    let database = std::fs::read(Path::new(&data).join("wallet.redb")).unwrap();
+    assert!(!database.windows(32).any(|window| window == seed.as_slice()));
+
+    let output = with_passphrase(&["init", "--data", &data], None);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("passphrase is required"));
+    let output = with_passphrase(&["init", "--data", &data], Some(&wrong));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not open"));
+    let output = with_passphrase(&["init", "--data", &data], Some(&right));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), id);
+
+    // A wallet created in clear is sealed the first time it is opened
+    // with a passphrase, and its seed record no longer holds the seed.
+    let plain = world.path("plain");
+    let plain_id = ok(&["init", "--data", &plain, "--seed", &seed_hex]);
+    let database = std::fs::read(Path::new(&plain).join("wallet.redb")).unwrap();
+    assert!(database.windows(32).any(|window| window == seed.as_slice()));
+    let output = with_passphrase(&["init", "--data", &plain], Some(&right));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), plain_id);
+    let output = with_passphrase(&["init", "--data", &plain], None);
+    assert!(!output.status.success());
+}
+
+#[test]
+fn init_refuses_a_different_seed_for_an_existing_device() {
+    let world = World::new();
+    let data = world.path("device");
+    ok(&["init", "--data", &data, "--seed", &"01".repeat(32)]);
+    let reason = refused(&["init", "--data", &data, "--seed", &"02".repeat(32)]);
+    assert!(reason.contains("different seed"), "{reason}");
 }

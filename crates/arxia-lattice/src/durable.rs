@@ -31,7 +31,9 @@
 //!
 //! # Layout
 //!
-//! - `w/k`: the 32-byte signing seed.
+//! - `w/k`: the signing seed: 32 bytes as is, or 90 bytes sealed under
+//!   a passphrase (see [`arxia_crypto::sealed`] and
+//!   [`DurableWallet::open_with_passphrase`]).
 //! - `w/b/<sequence, 8 bytes big-endian>`: one block in the 193-byte
 //!   compact form, in acceptance order.
 //! - `w/i/<account, 32 bytes>`: the issuance certificate held for an
@@ -48,8 +50,12 @@
 //!
 //! # Scope
 //!
-//! The signing seed is stored as is; encryption at rest belongs to the
-//! storage layer or the hardware. A holder who restores an older copy
+//! The signing seed is stored as is unless the wallet is opened with
+//! [`DurableWallet::open_with_passphrase`], which seals it under the
+//! passphrase (Argon2id and ChaCha20-Poly1305). Once sealed, the seed
+//! is never written in clear again and every open needs the
+//! passphrase. The seed is held in memory in clear while the wallet is
+//! open. A holder who restores an older copy
 //! of the storage medium gets an older wallet: that case is covered by
 //! confirmations from other nodes, not by local persistence.
 
@@ -71,6 +77,8 @@ use alloc::{
     vec::Vec,
 };
 use arxia_core::{ArxiaError, StorageFault};
+pub use arxia_crypto::kdf::KdfParams;
+use arxia_crypto::sealed::{self, SealError};
 use arxia_storage::{BatchOp, StorageBackend};
 
 const SEED_KEY: &[u8] = b"w/k";
@@ -168,6 +176,11 @@ impl<S: StorageBackend> DurableWallet<S> {
         entropy: impl FnOnce() -> [u8; 32],
     ) -> Result<Self, ArxiaError> {
         let seed = match storage.get(SEED_KEY)? {
+            Some(bytes) if sealed::is_sealed(&bytes) => {
+                return Err(ArxiaError::Storage {
+                    fault: StorageFault::SeedLocked,
+                })
+            }
             Some(bytes) => <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| undecodable())?,
             None => {
                 let seed = entropy();
@@ -175,7 +188,71 @@ impl<S: StorageBackend> DurableWallet<S> {
                 seed
             }
         };
+        Self::open_with_seed(storage, config, seed)
+    }
 
+    /// As [`DurableWallet::open_with_entropy`], with the signing seed
+    /// sealed under `passphrase` at rest.
+    ///
+    /// - No wallet yet: a new seed is made from `entropy` and stored
+    ///   sealed, never in clear.
+    /// - A seed stored in clear: it is sealed now, and the clear
+    ///   record replaced.
+    /// - A sealed seed: it is opened with `passphrase`; `params` are
+    ///   ignored, the record carries its own.
+    ///
+    /// `entropy` is called at most once and must return 60 bytes from
+    /// a cryptographic source: a seed (32), a salt (16), a nonce (12).
+    ///
+    /// # Errors
+    ///
+    /// - [`StorageFault::SeedPassphrase`] if the passphrase does not
+    ///   open the sealed seed.
+    /// - [`StorageFault::RecordUndecodable`] if the seed record is
+    ///   neither a seed nor a sealed seed, or its parameters are out
+    ///   of range.
+    /// - As [`DurableWallet::open_with_entropy`] otherwise.
+    pub fn open_with_passphrase(
+        mut storage: S,
+        config: WalletConfig,
+        passphrase: &[u8],
+        params: KdfParams,
+        entropy: impl FnOnce() -> [u8; 60],
+    ) -> Result<Self, ArxiaError> {
+        let held = storage.get(SEED_KEY)?;
+        let seed = match held {
+            Some(bytes) if sealed::is_sealed(&bytes) => sealed::open_seed(&bytes, passphrase)
+                .map_err(|error| match error {
+                    SealError::Passphrase => ArxiaError::Storage {
+                        fault: StorageFault::SeedPassphrase,
+                    },
+                    SealError::Malformed | SealError::Parameters => undecodable(),
+                })?,
+            held => {
+                let fresh = entropy();
+                let seed = match held {
+                    Some(bytes) => {
+                        <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| undecodable())?
+                    }
+                    None => <[u8; 32]>::try_from(&fresh[..32]).map_err(|_| undecodable())?,
+                };
+                let salt = <[u8; 16]>::try_from(&fresh[32..48]).map_err(|_| undecodable())?;
+                let nonce = <[u8; 12]>::try_from(&fresh[48..]).map_err(|_| undecodable())?;
+                let record = sealed::seal_seed(&seed, passphrase, params, salt, nonce)
+                    .map_err(|_| undecodable())?;
+                storage.put(SEED_KEY, &record)?;
+                seed
+            }
+        };
+        Self::open_with_seed(storage, config, seed)
+    }
+
+    /// Open with a seed already read (and, if sealed, opened).
+    fn open_with_seed(
+        storage: S,
+        config: WalletConfig,
+        seed: [u8; 32],
+    ) -> Result<Self, ArxiaError> {
         let mut records: Vec<Vec<u8>> = Vec::new();
         let mut last_sequence: Option<u64> = None;
         storage.scan_prefix(BLOCK_PREFIX, &mut |key, value| {

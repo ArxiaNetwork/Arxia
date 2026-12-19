@@ -17,7 +17,7 @@
 //!
 //! ```text
 //! offline_settlement authority-init --dir AUTH
-//! offline_settlement init     --data DIR
+//! offline_settlement init     --data DIR [--seed HEX]
 //! offline_settlement network  --issuers AUTH/issuers.json --witness KEY:WEIGHT... --out NET
 //! offline_settlement certify  --dir AUTH --account KEY --amount N --out CERT
 //! offline_settlement open     --data DIR --network NET [--certificate CERT]
@@ -52,6 +52,17 @@
 //! ```
 //!
 //! Amounts are in micro-ARX.
+//!
+//! If the environment variable `ARXIA_PASSPHRASE_FILE` names a file,
+//! its first line is the passphrase that seals the device's signing
+//! seed at rest (Argon2id and ChaCha20-Poly1305): a new seed is stored
+//! sealed, a seed in clear is sealed on the next open, and a sealed
+//! seed cannot be opened without it. `ARXIA_KDF_MEMORY_KIB` sets the
+//! Argon2id memory for a seed sealed from now on (default 19456).
+//!
+//! `init --seed HEX` creates the device from a known seed, for
+//! example one derived from a backup. Restoring a device this way
+//! gives it the key, not the history: see `ingest`.
 
 use std::error::Error;
 use std::fs;
@@ -61,6 +72,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arxia_core::ArxiaError;
 use arxia_finality::witness::{receive_final, Witness, WitnessRoster};
 use arxia_lattice::bundle::{decode, encode, Frame};
+use arxia_lattice::durable::KdfParams;
 use arxia_lattice::witness::WitnessConfirmation;
 use arxia_lattice::{
     BlockType, DurableWallet, EquivocationProof, IssuanceCertificate, IssuancePolicy,
@@ -177,6 +189,55 @@ impl Network {
     }
 }
 
+/// The passphrase from `ARXIA_PASSPHRASE_FILE`, if set.
+fn passphrase() -> Outcome<Option<Vec<u8>>> {
+    match std::env::var_os("ARXIA_PASSPHRASE_FILE") {
+        None => Ok(None),
+        Some(path) => {
+            let text = fs::read_to_string(path)?;
+            let line = text.lines().next().unwrap_or("");
+            if line.is_empty() {
+                return Err("the passphrase file is empty".into());
+            }
+            Ok(Some(line.as_bytes().to_vec()))
+        }
+    }
+}
+
+fn kdf_params() -> Outcome<KdfParams> {
+    let mut params = KdfParams::DEFAULT;
+    if let Some(memory) = std::env::var_os("ARXIA_KDF_MEMORY_KIB") {
+        params.memory_kib = memory.to_string_lossy().parse()?;
+    }
+    Ok(params)
+}
+
+/// 32 random bytes from the workspace's cryptographic source.
+fn random32() -> [u8; 32] {
+    arxia_lattice::Wallet::new().seed()
+}
+
+/// Open (or create) the wallet in `data`, with `seed` for a new one.
+fn open_wallet(data: &str, config: WalletConfig, seed: Option<[u8; 32]>) -> Outcome<Device> {
+    let storage = database(data)?;
+    let new_seed = move || seed.unwrap_or_else(random32);
+    Ok(match passphrase()? {
+        Some(passphrase) => DurableWallet::open_with_passphrase(
+            storage,
+            config,
+            &passphrase,
+            kdf_params()?,
+            move || {
+                let mut bytes = [0u8; 60];
+                bytes[..32].copy_from_slice(&new_seed());
+                bytes[32..].copy_from_slice(&random32()[..28]);
+                bytes
+            },
+        )?,
+        None => DurableWallet::open_with_entropy(storage, config, new_seed)?,
+    })
+}
+
 fn database(data: &str) -> Outcome<RedbStorage> {
     fs::create_dir_all(data)?;
     Ok(RedbStorage::open(Path::new(data).join("wallet.redb"))?)
@@ -185,7 +246,7 @@ fn database(data: &str) -> Outcome<RedbStorage> {
 /// Open the device in `--data` under the configuration in `--network`.
 fn device(flags: &Flags) -> Outcome<(Device, Network)> {
     let network = Network::load(flags.one("network")?)?;
-    let wallet = DurableWallet::open_with_config(database(flags.one("data")?)?, network.config()?)?;
+    let wallet = open_wallet(flags.one("data")?, network.config()?, None)?;
     Ok((wallet, network))
 }
 
@@ -227,7 +288,13 @@ fn certify(flags: &Flags) -> Outcome<()> {
 }
 
 fn init(flags: &Flags) -> Outcome<()> {
-    let wallet = DurableWallet::open(database(flags.one("data")?)?)?;
+    let seed = flags.optional("seed")?.map(key_from_hex).transpose()?;
+    let wallet = open_wallet(flags.one("data")?, WalletConfig::default(), seed)?;
+    if let Some(seed) = seed {
+        if wallet.wallet().seed() != seed {
+            return Err("this device already holds a different seed".into());
+        }
+    }
     println!("{}", wallet.id());
     Ok(())
 }
@@ -486,9 +553,12 @@ fn ingest(flags: &Flags) -> Outcome<()> {
     if rest.iter().any(|frame| matches!(frame, Frame::Payment(_))) {
         let outcome = wallet
             .ingest_bundle(&rest)
-            .and_then(|(payment, _confirmations)| wallet.ingest(&payment));
+            .and_then(|(payment, _confirmations)| wallet.ingest(&payment).map(|()| payment));
         match outcome {
-            Ok(()) => println!("accepted"),
+            Ok(payment) => println!(
+                "accepted {} {} {}",
+                payment.account, payment.nonce, payment.hash
+            ),
             Err(error @ (ArxiaError::NonceConflict { .. } | ArxiaError::Equivocation { .. })) => {
                 println!("refused: {error}");
             }
