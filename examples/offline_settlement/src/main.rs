@@ -37,6 +37,28 @@
 //! offline_settlement attest   --data WITNESS --network NET --in BUNDLE --synced UNIX [--now UNIX] --out ATTESTATION
 //! ```
 //!
+//! The witness roster can be fixed in the network file (`--witness`),
+//! or governed: the network file then names the hash of a genesis
+//! roster certificate and a chain file, and the roster changes by
+//! epochs signed by governance keys (SLH-DSA, see
+//! `arxia_lattice::roster`):
+//!
+//! ```text
+//! offline_settlement governance-key --out KEY
+//! offline_settlement roster-draft   --out CERT (--network-id HEX | --after NET) --valid-from UNIX --overlap S
+//!                                   --expires UNIX --governance-threshold T --governance PUBKEY... --witness KEY:WEIGHT:IDENTITY...
+//! offline_settlement roster-sign    --cert CERT --key KEY [--after NET]
+//! offline_settlement network        --issuers AUTH/issuers.json --genesis HASH --chain FILE --out NET
+//! offline_settlement roster-add     --network NET --in CERT_OR_CHAIN
+//! offline_settlement roster-show    --network NET
+//! offline_settlement roster-export  --network NET [--since EPOCH] --out CHAIN
+//! ```
+//!
+//! Finality is then judged under the roster in force at the time of
+//! the command, with the previous epoch's roster also counting during
+//! the new epoch's overlap window. `ARXIA_NOW` (Unix seconds) replaces
+//! the clock, for tests.
+//!
 //! `proofs` and `ingest` print one line per frozen account:
 //! `frozen ACCOUNT NONCE`. `attest` is a witness's signed statement of
 //! when it last synced with a quorum (see [`attest`]).
@@ -70,9 +92,11 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arxia_core::ArxiaError;
+use arxia_crypto::slh_dsa;
 use arxia_finality::witness::{receive_final, Witness, WitnessRoster};
 use arxia_lattice::bundle::{decode, encode, Frame};
 use arxia_lattice::durable::KdfParams;
+use arxia_lattice::roster::{RosterBody, RosterCertificate, RosterChain, RosterWitness};
 use arxia_lattice::witness::WitnessConfirmation;
 use arxia_lattice::{
     BlockType, DurableWallet, EquivocationProof, IssuanceCertificate, IssuancePolicy,
@@ -98,12 +122,39 @@ struct WitnessEntry {
     weight: u64,
 }
 
-/// What every device of one network is configured with.
+/// Where a governed roster comes from: the hash of the trusted genesis
+/// certificate, and the file holding the certificate chain (relative to
+/// the network file).
+#[derive(Serialize, Deserialize)]
+struct RosterSource {
+    genesis: String,
+    chain: String,
+}
+
+/// What every device of one network is configured with. The roster is
+/// either a fixed list of witnesses or a governed chain of roster
+/// certificates. The file itself never changes when the roster does.
 #[derive(Serialize, Deserialize)]
 struct Network {
     threshold: usize,
     issuers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     witnesses: Vec<WitnessEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster: Option<RosterSource>,
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+/// The current time in Unix seconds, or `ARXIA_NOW` if set.
+fn now() -> Outcome<u32> {
+    if let Some(value) = std::env::var_os("ARXIA_NOW") {
+        return Ok(value.to_str().ok_or("ARXIA_NOW is not text")?.parse()?);
+    }
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?)
 }
 
 /// Command-line flags, in order of appearance.
@@ -169,16 +220,62 @@ fn policy(threshold: usize, issuers: &[String]) -> Outcome<IssuancePolicy> {
 
 impl Network {
     fn load(path: &str) -> Outcome<Self> {
-        Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+        let mut network: Self = serde_json::from_str(&fs::read_to_string(path)?)?;
+        if network.witnesses.is_empty() == network.roster.is_none() {
+            return Err("a network file needs either witnesses or a roster, not both".into());
+        }
+        network.path = PathBuf::from(path);
+        Ok(network)
     }
 
+    /// Path of the roster chain file, for a governed roster.
+    fn chain_path(&self) -> Option<PathBuf> {
+        let source = self.roster.as_ref()?;
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        Some(dir.join(&source.chain))
+    }
+
+    fn genesis(&self) -> Outcome<[u8; 32]> {
+        let source = self
+            .roster
+            .as_ref()
+            .ok_or("this network has a fixed roster")?;
+        key_from_hex(&source.genesis)
+    }
+
+    /// The checked roster chain, for a governed roster.
+    fn chain(&self) -> Outcome<Option<RosterChain>> {
+        let Some(path) = self.chain_path() else {
+            return Ok(None);
+        };
+        let bytes = fs::read(&path).map_err(|e| {
+            format!(
+                "no roster chain at {} ({e}); add the genesis certificate with roster-add",
+                path.display()
+            )
+        })?;
+        Ok(Some(RosterChain::from_bytes(&self.genesis()?, &bytes)?))
+    }
+
+    /// The roster that decides finality now.
     fn roster(&self) -> Outcome<WitnessRoster> {
+        if let Some(chain) = self.chain()? {
+            return Ok(chain.roster_at(now()?)?);
+        }
         let entries = self
             .witnesses
             .iter()
             .map(|entry| Ok((key_from_hex(&entry.key)?, entry.weight)))
             .collect::<Outcome<Vec<_>>>()?;
         Ok(WitnessRoster::new(entries)?)
+    }
+
+    /// The epoch in force now; 0 for a fixed roster.
+    fn epoch(&self) -> Outcome<u32> {
+        Ok(match self.chain()? {
+            Some(chain) => chain.current_at(now()?)?.body().epoch,
+            None => 0,
+        })
     }
 
     fn config(&self) -> Outcome<WalletConfig> {
@@ -312,13 +409,35 @@ fn network(flags: &Flags) -> Outcome<()> {
             })
         })
         .collect::<Outcome<Vec<_>>>()?;
+    let roster = match (flags.optional("genesis")?, flags.optional("chain")?) {
+        (Some(genesis), Some(chain)) => {
+            key_from_hex(genesis)?;
+            Some(RosterSource {
+                genesis: genesis.to_string(),
+                chain: chain.to_string(),
+            })
+        }
+        (None, None) => None,
+        _ => return Err("--genesis and --chain go together".into()),
+    };
+    if witnesses.is_empty() == roster.is_none() {
+        return Err("give either --witness or --genesis and --chain".into());
+    }
+    let fixed = roster.is_none();
     let network = Network {
         threshold: issuers.threshold,
         issuers: issuers.issuers,
         witnesses,
+        roster,
+        path: PathBuf::new(),
     };
-    // Refuse to write a configuration no device could load.
-    network.config()?;
+    // Refuse to write a configuration no device could load. A governed
+    // roster is checked when its certificates are added.
+    if fixed {
+        network.config()?;
+    } else {
+        policy(network.threshold, &network.issuers)?;
+    }
     fs::write(flags.one("out")?, serde_json::to_string_pretty(&network)?)?;
     Ok(())
 }
@@ -356,7 +475,17 @@ fn pay(flags: &Flags) -> Outcome<()> {
 }
 
 fn witness(flags: &Flags) -> Outcome<()> {
-    let (mut wallet, _network) = device(flags)?;
+    let (mut wallet, network) = device(flags)?;
+    // Under a governed roster, only a witness of the epoch in force (or
+    // of the previous one, during its overlap) confirms: a witness that
+    // was removed stops. A fixed roster leaves this to the receivers,
+    // which ignore confirmations from outside it.
+    let own = SigningKey::from_bytes(&wallet.wallet().seed())
+        .verifying_key()
+        .to_bytes();
+    if network.roster.is_some() && !network.roster()?.recognises(&own) {
+        return Err(format!("this device is not a witness of epoch {}", network.epoch()?).into());
+    }
     let frames = decode(&fs::read(flags.one("in")?)?)?;
     let (payment, _confirmations) = wallet.ingest_bundle(&frames)?;
     // The ledger accepts again a block it already holds, even at a
@@ -571,18 +700,23 @@ fn ingest(flags: &Flags) -> Outcome<()> {
 
 /// Domain prefix of a freshness attestation. This is a convention of
 /// the Reticulum adapter, not one of Arxia's settlement rules.
-const FRESHNESS_DOMAIN: &[u8] = b"arxia-rns-freshness-v1";
+const FRESHNESS_DOMAIN: &[u8] = b"arxia-rns-freshness-v2";
 
 /// A witness's signed statement that, when it confirmed the payment in
 /// `--in`, it had last synced with a quorum of the roster at
 /// `--synced` (Unix seconds, 0 for never). A receiver can then give no
 /// weight to a confirmation from a witness that was cut off.
 ///
+/// It also names the roster epoch the witness confirmed under, so a
+/// receiver can tell confirmations of an old epoch apart.
+///
 /// Signed message: domain, witness key (32), block hash (32), synced
-/// (4, big-endian), issued (4, big-endian). Output: synced, issued,
-/// signature: 72 bytes. Prints `ACCOUNT NONCE HASH` of the payment.
+/// (4, big-endian), issued (4), epoch (4). Output: synced, issued,
+/// epoch, signature: 76 bytes. Prints `ACCOUNT NONCE HASH` of the
+/// payment.
 fn attest(flags: &Flags) -> Outcome<()> {
-    let (wallet, _network) = device(flags)?;
+    let (wallet, network) = device(flags)?;
+    let epoch = network.epoch()?;
     let frames = decode(&fs::read(flags.one("in")?)?)?;
     let payment = frames
         .iter()
@@ -594,10 +728,7 @@ fn attest(flags: &Flags) -> Outcome<()> {
     let synced: u32 = flags.one("synced")?.parse()?;
     let issued: u32 = match flags.optional("now")? {
         Some(now) => now.parse()?,
-        None => SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_secs()
-            .try_into()?,
+        None => now()?,
     };
     let hash = key_from_hex(&payment.hash)?;
     let key = SigningKey::from_bytes(&wallet.wallet().seed());
@@ -606,12 +737,280 @@ fn attest(flags: &Flags) -> Outcome<()> {
     message.extend_from_slice(&hash);
     message.extend_from_slice(&synced.to_be_bytes());
     message.extend_from_slice(&issued.to_be_bytes());
-    let mut out = Vec::with_capacity(72);
+    message.extend_from_slice(&epoch.to_be_bytes());
+    let mut out = Vec::with_capacity(76);
     out.extend_from_slice(&synced.to_be_bytes());
     out.extend_from_slice(&issued.to_be_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
     out.extend_from_slice(&key.sign(&message).to_bytes());
     fs::write(flags.one("out")?, out)?;
     println!("{} {} {}", payment.account, payment.nonce, payment.hash);
+    Ok(())
+}
+
+fn slh_public_from_hex(text: &str) -> Outcome<[u8; slh_dsa::PUBLIC_KEY_LEN]> {
+    key_from_hex(text)
+}
+
+fn read_governance_key(path: &str) -> Outcome<[u8; slh_dsa::SECRET_KEY_LEN]> {
+    let bytes = hex::decode(fs::read_to_string(path)?.trim())?;
+    <[u8; slh_dsa::SECRET_KEY_LEN]>::try_from(bytes.as_slice())
+        .map_err(|_| "a governance key file holds 64 bytes of hex".into())
+}
+
+/// Make an SLH-DSA governance key. The secret goes to `--out` (readable
+/// by its owner only), the public key is printed. Keep the file offline.
+fn governance_key(flags: &Flags) -> Outcome<()> {
+    let mut seed = [0u8; slh_dsa::SEED_LEN];
+    seed[..32].copy_from_slice(&random32());
+    seed[32..].copy_from_slice(&random32()[..16]);
+    let (secret, public) = slh_dsa::keypair_from_seed(&seed);
+    let path = flags.one("out")?;
+    if Path::new(path).exists() {
+        return Err(format!("{path} already exists").into());
+    }
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(hex::encode(secret).as_bytes())?;
+    }
+    println!("{}", hex::encode(public));
+    Ok(())
+}
+
+/// Write an unsigned roster certificate. With `--after NET` it is the
+/// next epoch of that network's chain; with `--network-id` it is a
+/// genesis certificate. Prints the body hash.
+fn roster_draft(flags: &Flags) -> Outcome<()> {
+    let (network_id, epoch, previous) =
+        match (flags.optional("after")?, flags.optional("network-id")?) {
+            (Some(after), None) => {
+                let chain = Network::load(after)?
+                    .chain()?
+                    .ok_or("that network has a fixed roster")?;
+                let last = chain.latest().body();
+                (last.network, last.epoch + 1, last.hash())
+            }
+            (None, Some(id)) => (key_from_hex(id)?, 1, [0u8; 32]),
+            _ => return Err("give one of --after NET or --network-id HEX".into()),
+        };
+    if let Some(given) = flags.optional("epoch")? {
+        if given.parse::<u32>()? != epoch {
+            return Err(format!("the next epoch is {epoch}").into());
+        }
+    }
+    let governance = flags
+        .all("governance")
+        .into_iter()
+        .map(slh_public_from_hex)
+        .collect::<Outcome<Vec<_>>>()?;
+    let witnesses = flags
+        .all("witness")
+        .into_iter()
+        .map(|entry| {
+            let parts: Vec<&str> = entry.split(':').collect();
+            let [key, weight, identity] = parts.as_slice() else {
+                return Err("--witness takes KEY:WEIGHT:IDENTITY".into());
+            };
+            let binding = hex::decode(identity)?;
+            Ok(RosterWitness {
+                key: key_from_hex(key)?,
+                weight: weight.parse()?,
+                binding: <[u8; 16]>::try_from(binding.as_slice())
+                    .map_err(|_| "a Reticulum identity hash is 16 bytes of hex")?,
+            })
+        })
+        .collect::<Outcome<Vec<_>>>()?;
+    let body = RosterBody {
+        network: network_id,
+        epoch,
+        previous,
+        valid_from: flags.one("valid-from")?.parse()?,
+        overlap: flags.one("overlap")?.parse()?,
+        expires: flags.one("expires")?.parse()?,
+        governance_threshold: flags.one("governance-threshold")?.parse()?,
+        governance,
+        witnesses,
+    };
+    let hash = body.hash();
+    let certificate = RosterCertificate::new(body)?;
+    fs::write(flags.one("out")?, certificate.to_bytes())?;
+    println!("{}", hex::encode(hash));
+    Ok(())
+}
+
+/// Add one governance signature to the certificate in `--cert`. The
+/// signing set is the governance set of the latest certificate of the
+/// chain in `--after NET`, or the certificate's own for genesis.
+fn roster_sign(flags: &Flags) -> Outcome<()> {
+    let path = flags.one("cert")?;
+    let mut certificate = RosterCertificate::from_bytes(&fs::read(path)?)?;
+    let signing_set = match flags.optional("after")? {
+        Some(after) => {
+            let chain = Network::load(after)?
+                .chain()?
+                .ok_or("that network has a fixed roster")?;
+            if certificate.body().previous != chain.latest().body().hash() {
+                return Err("this certificate does not follow that chain's latest epoch".into());
+            }
+            chain.latest().body().governance.clone()
+        }
+        None => {
+            if certificate.body().previous != [0u8; 32] {
+                return Err("only a genesis certificate is signed without --after".into());
+            }
+            certificate.body().governance.clone()
+        }
+    };
+    certificate.sign(&signing_set, &read_governance_key(flags.one("key")?)?)?;
+    fs::write(path, certificate.to_bytes())?;
+    println!("{} signatures", certificate.signatures().len());
+    Ok(())
+}
+
+/// Check and add roster certificates to the network's chain file: one
+/// certificate, or a chain export. Certificates the chain already holds
+/// are skipped; a different certificate for an epoch already held is
+/// refused. Prints the epoch of each certificate added, then `latest N`.
+fn roster_add(flags: &Flags) -> Outcome<()> {
+    let network = Network::load(flags.one("network")?)?;
+    let path = network
+        .chain_path()
+        .ok_or("this network has a fixed roster")?;
+    let bytes = fs::read(flags.one("in")?)?;
+    let incoming: Vec<RosterCertificate> = if bytes.starts_with(b"AXR") {
+        vec![RosterCertificate::from_bytes(&bytes)?]
+    } else {
+        arxia_lattice::roster::split(&bytes)?
+            .into_iter()
+            .map(RosterCertificate::from_bytes)
+            .collect::<Result<_, _>>()?
+    };
+    let mut chain = if path.exists() {
+        network.chain()?
+    } else {
+        None
+    };
+    for certificate in incoming {
+        let epoch = certificate.body().epoch;
+        match chain.as_mut() {
+            None => chain = Some(RosterChain::new(&network.genesis()?, certificate)?),
+            Some(chain) => {
+                if let Some(held) = chain
+                    .certificates()
+                    .iter()
+                    .find(|c| c.body().epoch == epoch)
+                {
+                    if held.body() != certificate.body() {
+                        return Err(format!(
+                            "a different certificate for epoch {epoch} is already held"
+                        )
+                        .into());
+                    }
+                    continue;
+                }
+                chain.append(certificate)?;
+            }
+        }
+        println!("added {epoch}");
+    }
+    let chain = chain.ok_or("no certificates")?;
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, chain.to_bytes())?;
+    fs::rename(&tmp, &path)?;
+    println!("latest {}", chain.latest().body().epoch);
+    Ok(())
+}
+
+/// The chain's certificates after epoch `--since` (default: all), in
+/// chain encoding, for passing to another device.
+fn roster_export(flags: &Flags) -> Outcome<()> {
+    let network = Network::load(flags.one("network")?)?;
+    let chain = network.chain()?.ok_or("this network has a fixed roster")?;
+    let since: u32 = flags
+        .optional("since")?
+        .map(str::parse)
+        .transpose()?
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    for certificate in chain
+        .certificates()
+        .iter()
+        .filter(|c| c.body().epoch > since)
+    {
+        let bytes = certificate.to_bytes();
+        out.extend_from_slice(&u32::try_from(bytes.len())?.to_be_bytes());
+        out.extend_from_slice(&bytes);
+    }
+    fs::write(flags.one("out")?, out)?;
+    Ok(())
+}
+
+/// Print the roster in force now as JSON: epoch, witnesses, whether the
+/// previous roster still counts and until when, the latest epoch known,
+/// and `index`, every witness key of the chain in order of first
+/// appearance (a stable numbering for compact encodings).
+fn roster_show(flags: &Flags) -> Outcome<()> {
+    let network = Network::load(flags.one("network")?)?;
+    let entry = |w: &RosterWitness| serde_json::json!({"key": hex::encode(w.key), "weight": w.weight, "identity": hex::encode(w.binding)});
+    let out = match network.chain()? {
+        None => serde_json::json!({
+            "epoch": 0,
+            "latest": 0,
+            "witnesses": network.witnesses.iter().map(|w| serde_json::json!({"key": w.key, "weight": w.weight})).collect::<Vec<_>>(),
+            "index": network.witnesses.iter().map(|w| w.key.clone()).collect::<Vec<_>>(),
+            "previous": null,
+            "overlap_until": null,
+        }),
+        Some(chain) => {
+            let now = now()?;
+            let mut index: Vec<String> = Vec::new();
+            for certificate in chain.certificates() {
+                for w in &certificate.body().witnesses {
+                    let key = hex::encode(w.key);
+                    if !index.contains(&key) {
+                        index.push(key);
+                    }
+                }
+            }
+            let current = chain.current_at(now)?;
+            let position = chain
+                .certificates()
+                .iter()
+                .position(|c| c.body().epoch == current.body().epoch)
+                .unwrap_or(0);
+            let overlap_until = chain.overlap_until(now);
+            let previous = match (overlap_until, position.checked_sub(1)) {
+                (Some(_), Some(p)) => serde_json::json!(chain.certificates()[p]
+                    .body()
+                    .witnesses
+                    .iter()
+                    .map(entry)
+                    .collect::<Vec<_>>()),
+                _ => serde_json::Value::Null,
+            };
+            let body = current.body();
+            serde_json::json!({
+                "epoch": body.epoch,
+                "latest": chain.latest().body().epoch,
+                "hash": hex::encode(body.hash()),
+                "valid_from": body.valid_from,
+                "expires": body.expires,
+                "expired": now >= body.expires,
+                "witnesses": body.witnesses.iter().map(entry).collect::<Vec<_>>(),
+                "previous": previous,
+                "overlap_until": overlap_until,
+                "next_valid_from": chain.certificates().get(position + 1).map(|c| c.body().valid_from),
+                "index": index,
+            })
+        }
+    };
+    println!("{}", serde_json::to_string(&out)?);
     Ok(())
 }
 
@@ -635,6 +1034,12 @@ pub fn run(args: &[String]) -> Outcome<()> {
         "proofs" => proofs(&flags),
         "ingest" => ingest(&flags),
         "attest" => attest(&flags),
+        "governance-key" => governance_key(&flags),
+        "roster-draft" => roster_draft(&flags),
+        "roster-sign" => roster_sign(&flags),
+        "roster-add" => roster_add(&flags),
+        "roster-export" => roster_export(&flags),
+        "roster-show" => roster_show(&flags),
         other => Err(format!("unknown command '{other}'").into()),
     }
 }

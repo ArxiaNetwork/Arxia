@@ -588,6 +588,33 @@ pub enum WitnessFault {
     /// not 32 bytes of hex.
     #[error("the confirmation could not be decoded")]
     Undecodable,
+    /// A roster certificate does not decode, or a field is out of range.
+    #[error("the roster certificate is malformed")]
+    CertificateMalformed,
+    /// A roster certificate is not signed by enough distinct keys of the
+    /// governance set that must sign it.
+    #[error("the roster certificate has {valid} valid governance signatures, {needed} needed")]
+    CertificateSignatures {
+        /// Distinct valid signatures from the governance set.
+        valid: usize,
+        /// Signatures the governance set requires.
+        needed: usize,
+    },
+    /// A roster certificate does not follow the one before it: another
+    /// network, an epoch out of sequence, a wrong previous hash, an
+    /// earlier start, or a genesis certificate that is not the trusted one.
+    #[error("the roster certificate does not follow the chain")]
+    ChainBroken,
+    /// No roster certificate of the chain has started yet.
+    #[error("no roster epoch has started yet")]
+    RosterNotYetValid,
+    /// The current roster certificate has passed its expiry, and no later
+    /// one is known. Nothing is final under an expired roster.
+    #[error("the roster of epoch {epoch} expired")]
+    RosterExpired {
+        /// Epoch of the expired roster.
+        epoch: u32,
+    },
 }
 
 /// The specific fault behind an [`ArxiaError::Issuance`].

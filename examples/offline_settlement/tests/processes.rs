@@ -666,20 +666,22 @@ fn an_attestation_is_signed_by_the_witness_key() {
     let fields: Vec<&str> = printed.split(' ').collect();
     assert_eq!(fields[..2], [alice.as_str(), "2"]);
     let attestation = std::fs::read(&out).unwrap();
-    assert_eq!(attestation.len(), 72);
+    assert_eq!(attestation.len(), 76);
     assert_eq!(attestation[..4], 1_700_000_000u32.to_be_bytes());
     assert_eq!(attestation[4..8], 1_700_000_600u32.to_be_bytes());
+    // A fixed roster has epoch 0.
+    assert_eq!(attestation[8..12], 0u32.to_be_bytes());
 
     let key: [u8; 32] = hex::decode(&witness_key).unwrap().try_into().unwrap();
-    let mut message = b"arxia-rns-freshness-v1".to_vec();
+    let mut message = b"arxia-rns-freshness-v2".to_vec();
     message.extend_from_slice(&key);
     message.extend_from_slice(&hex::decode(fields[2]).unwrap());
-    message.extend_from_slice(&attestation[..8]);
-    let signature = Signature::from_slice(&attestation[8..]).unwrap();
+    message.extend_from_slice(&attestation[..12]);
+    let signature = Signature::from_slice(&attestation[12..]).unwrap();
     let key = VerifyingKey::from_bytes(&key).unwrap();
     assert!(key.verify(&message, &signature).is_ok());
     // Any change to the stated sync time breaks the signature.
-    let at = message.len() - 8;
+    let at = message.len() - 12;
     message[at] ^= 1;
     assert!(key.verify(&message, &signature).is_err());
 }
@@ -797,4 +799,409 @@ fn init_refuses_a_different_seed_for_an_existing_device() {
     ok(&["init", "--data", &data, "--seed", &"01".repeat(32)]);
     let reason = refused(&["init", "--data", &data, "--seed", &"02".repeat(32)]);
     assert!(reason.contains("different seed"), "{reason}");
+}
+
+/// Run a step with the clock set to `now`.
+fn run_at(now: u32, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_offline_settlement"))
+        .args(args)
+        .env("ARXIA_NOW", now.to_string())
+        .output()
+        .expect("the example binary runs")
+}
+
+fn ok_at(now: u32, args: &[&str]) -> String {
+    let output = run_at(now, args);
+    assert!(
+        output.status.success(),
+        "{args:?} at {now} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn refused_at(now: u32, args: &[&str]) -> String {
+    let output = run_at(now, args);
+    assert!(
+        !output.status.success(),
+        "{args:?} at {now} was expected to fail"
+    );
+    String::from_utf8_lossy(&output.stderr).trim().to_string()
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+#[test]
+fn a_governed_roster_adds_a_witness_by_a_new_epoch() {
+    // Epoch 1 has four witnesses; epoch 2, signed by two of three
+    // governance keys, adds a fifth. During epoch 2's overlap window,
+    // confirmations under epoch 1 still count; after it they do not.
+    const T0: u32 = 1_800_000_000;
+    let root = tempfile::tempdir().unwrap();
+    let path = |name: &str| root.path().join(name).to_string_lossy().to_string();
+    ok(&["authority-init", "--dir", &path("authority")]);
+    let witnesses: Vec<String> = (1..=5).map(|i| path(&format!("w{i}"))).collect();
+    let keys: Vec<String> = witnesses
+        .iter()
+        .map(|w| ok(&["init", "--data", w]))
+        .collect();
+    let entry = |i: usize| format!("{}:10:{:032x}", keys[i], i + 1);
+    let governance: Vec<String> = (0..3)
+        .map(|i| ok(&["governance-key", "--out", &path(&format!("gov{i}.key"))]))
+        .collect();
+    // A key file is never overwritten.
+    let reason = refused(&["governance-key", "--out", &path("gov0.key")]);
+    assert!(reason.contains("already exists"), "{reason}");
+
+    let draft = |out: &str, start: u32, after: Option<&str>, members: &[usize]| -> String {
+        let start = start.to_string();
+        let expires = (T0 + 1_000_000).to_string();
+        let mut args: Vec<String> = vec!["roster-draft".into(), "--out".into(), out.into()];
+        match after {
+            Some(network) => args.extend(["--after".into(), network.into()]),
+            None => args.extend(["--network-id".into(), "ab".repeat(32)]),
+        }
+        args.extend(
+            [
+                "--valid-from",
+                &start,
+                "--overlap",
+                "500",
+                "--expires",
+                &expires,
+                "--governance-threshold",
+                "2",
+            ]
+            .map(String::from),
+        );
+        for key in &governance {
+            args.extend(["--governance".into(), key.clone()]);
+        }
+        for i in members {
+            args.extend(["--witness".into(), entry(*i)]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        ok(&args)
+    };
+
+    // Genesis: epoch 1, signed by its own governance set.
+    let genesis = path("epoch1.cert");
+    let genesis_hash = draft(&genesis, T0, None, &[0, 1, 2, 3]);
+    for i in [0, 2] {
+        ok(&[
+            "roster-sign",
+            "--cert",
+            &genesis,
+            "--key",
+            &path(&format!("gov{i}.key")),
+        ]);
+    }
+    let network = path("network.json");
+    ok(&[
+        "network",
+        "--issuers",
+        &path("authority/issuers.json"),
+        "--genesis",
+        &genesis_hash,
+        "--chain",
+        "roster.chain",
+        "--out",
+        &network,
+    ]);
+    // Without the genesis certificate the network has no roster yet.
+    let reason = refused_at(T0, &["roster-show", "--network", &network]);
+    assert!(reason.contains("roster-add"), "{reason}");
+    assert_eq!(
+        ok(&["roster-add", "--network", &network, "--in", &genesis]),
+        "added 1\nlatest 1"
+    );
+    let shown: serde_json::Value =
+        serde_json::from_str(&ok_at(T0 + 10, &["roster-show", "--network", &network])).unwrap();
+    assert_eq!(shown["epoch"], 1);
+    assert_eq!(shown["witnesses"].as_array().unwrap().len(), 4);
+
+    let device = |name: &str| ok(&["init", "--data", &path(name)]);
+    let (alice, bob, dave) = (device("alice"), device("bob"), device("dave"));
+    let at = T0 + 10;
+    let cert = path("alice.certificate");
+    ok(&[
+        "certify",
+        "--dir",
+        &path("authority"),
+        "--account",
+        &alice,
+        "--amount",
+        &(100 * ARX).to_string(),
+        "--out",
+        &cert,
+    ]);
+    ok_at(
+        at,
+        &[
+            "open",
+            "--data",
+            &path("alice"),
+            "--network",
+            &network,
+            "--certificate",
+            &cert,
+        ],
+    );
+    for name in ["bob", "dave"] {
+        ok_at(at, &["open", "--data", &path(name), "--network", &network]);
+    }
+
+    let pay = |now: u32, to: &str, amount: u64, out: &str| {
+        let out = path(out);
+        ok_at(
+            now,
+            &[
+                "pay",
+                "--data",
+                &path("alice"),
+                "--network",
+                &network,
+                "--to",
+                to,
+                "--amount",
+                &(amount * ARX).to_string(),
+                "--out",
+                &out,
+            ],
+        );
+        out
+    };
+    let confirm = |now: u32, bundle: &str, who: &[usize], tag: &str| -> Vec<String> {
+        who.iter()
+            .map(|i| {
+                let out = path(&format!("{tag}.c{i}"));
+                ok_at(
+                    now,
+                    &[
+                        "witness",
+                        "--data",
+                        &witnesses[*i],
+                        "--network",
+                        &network,
+                        "--in",
+                        bundle,
+                        "--out",
+                        &out,
+                    ],
+                );
+                out
+            })
+            .collect()
+    };
+    let with_confirmations =
+        |command: &str, data: &str, bundle: &str, files: &[String]| -> Vec<String> {
+            let mut args: Vec<String> = [
+                command,
+                "--data",
+                &path(data),
+                "--network",
+                &network,
+                "--in",
+                bundle,
+            ]
+            .map(String::from)
+            .to_vec();
+            for f in files {
+                args.extend(["--confirmation".into(), f.clone()]);
+            }
+            args
+        };
+    let run_ok = |now: u32, args: Vec<String>| {
+        ok_at(now, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let run_refused = |now: u32, args: Vec<String>| {
+        refused_at(now, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+
+    // Epoch 1: Alice pays Bob, settled by three of the four witnesses.
+    let to_bob = pay(at, &bob, 30, "to-bob");
+    let reason = refused_at(
+        at,
+        &[
+            "witness",
+            "--data",
+            &witnesses[4],
+            "--network",
+            &network,
+            "--in",
+            &to_bob,
+            "--out",
+            &path("x"),
+        ],
+    );
+    assert!(reason.contains("not a witness of epoch 1"), "{reason}");
+    let first = confirm(at, &to_bob, &[0, 1, 2], "bob");
+    run_ok(at, with_confirmations("receive", "bob", &to_bob, &first));
+    run_ok(at, with_confirmations("settle", "alice", &to_bob, &first));
+
+    // Epoch 2 adds W5. One governance signature is not enough.
+    let second = path("epoch2.cert");
+    draft(&second, T0 + 1000, Some(&network), &[0, 1, 2, 3, 4]);
+    ok(&[
+        "roster-sign",
+        "--cert",
+        &second,
+        "--key",
+        &path("gov1.key"),
+        "--after",
+        &network,
+    ]);
+    let reason = refused(&["roster-add", "--network", &network, "--in", &second]);
+    assert!(
+        reason.contains("1 valid governance signatures, 2 needed"),
+        "{reason}"
+    );
+    ok(&[
+        "roster-sign",
+        "--cert",
+        &second,
+        "--key",
+        &path("gov2.key"),
+        "--after",
+        &network,
+    ]);
+    assert_eq!(
+        ok(&["roster-add", "--network", &network, "--in", &second]),
+        "added 2\nlatest 2"
+    );
+    // Adding it again changes nothing.
+    assert_eq!(
+        ok(&["roster-add", "--network", &network, "--in", &second]),
+        "latest 2"
+    );
+
+    // Another device takes the chain from an export.
+    let other = path("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::copy(&network, Path::new(&other).join("network.json")).unwrap();
+    let other_network = Path::new(&other)
+        .join("network.json")
+        .to_string_lossy()
+        .to_string();
+    let export = path("chain.export");
+    ok(&["roster-export", "--network", &network, "--out", &export]);
+    assert_eq!(
+        ok(&["roster-add", "--network", &other_network, "--in", &export]),
+        "added 1\nadded 2\nlatest 2"
+    );
+    assert_eq!(
+        std::fs::read(path("roster.chain")).unwrap(),
+        std::fs::read(Path::new(&other).join("roster.chain")).unwrap()
+    );
+
+    // Before epoch 2 starts, W5 is not yet a witness.
+    let shown: serde_json::Value =
+        serde_json::from_str(&ok_at(T0 + 500, &["roster-show", "--network", &network])).unwrap();
+    assert_eq!(
+        (shown["epoch"].as_u64(), shown["latest"].as_u64()),
+        (Some(1), Some(2))
+    );
+    assert_eq!(shown["next_valid_from"], T0 + 1000);
+
+    // During the overlap: the epoch-1 settlement is a valid starting
+    // point for W5, which has never seen Alice's account, and three
+    // epoch-1 witnesses still make a payment final.
+    let during = T0 + 1200;
+    let shown: serde_json::Value =
+        serde_json::from_str(&ok_at(during, &["roster-show", "--network", &network])).unwrap();
+    assert_eq!(shown["epoch"], 2);
+    assert_eq!(shown["overlap_until"], T0 + 1500);
+    assert_eq!(shown["previous"].as_array().unwrap().len(), 4);
+    assert_eq!(shown["index"].as_array().unwrap().len(), 5);
+    let to_dave = pay(during, &dave, 10, "to-dave");
+    copy_dir(Path::new(&path("dave")), Path::new(&path("dave-late")));
+    let old_three = confirm(during, &to_dave, &[0, 1, 2], "dave");
+    let all_five = confirm(during, &to_dave, &[0, 1, 2, 3, 4], "dave5");
+    run_ok(
+        during,
+        with_confirmations("receive", "dave", &to_dave, &old_three),
+    );
+    assert_eq!(
+        ok_at(
+            during,
+            &["balance", "--data", &path("dave"), "--network", &network]
+        ),
+        (10 * ARX).to_string()
+    );
+    // The attestation names the epoch.
+    let attestation = path("attestation");
+    ok_at(
+        during,
+        &[
+            "attest",
+            "--data",
+            &witnesses[4],
+            "--network",
+            &network,
+            "--in",
+            &to_dave,
+            "--synced",
+            &during.to_string(),
+            "--out",
+            &attestation,
+        ],
+    );
+    assert_eq!(
+        std::fs::read(&attestation).unwrap()[8..12],
+        2u32.to_be_bytes()
+    );
+
+    // After the overlap the same three epoch-1 confirmations are 30 of
+    // 50: they have expired. The epoch-2 confirmations still count.
+    let after = T0 + 1600;
+    let reason = run_refused(
+        after,
+        with_confirmations("receive", "dave-late", &to_dave, &old_three),
+    );
+    assert!(
+        reason.contains("not final: confirmed weight 30 of 50"),
+        "{reason}"
+    );
+    run_ok(
+        after,
+        with_confirmations("receive", "dave-late", &to_dave, &all_five),
+    );
+
+    // Alice settles her payment to Dave under epoch 2; her next payment,
+    // to a device opened after the overlap, is final with four of five.
+    run_ok(
+        during,
+        with_confirmations("settle", "alice", &to_dave, &all_five),
+    );
+    let carol = device("carol");
+    ok_at(
+        after,
+        &["open", "--data", &path("carol"), "--network", &network],
+    );
+    let to_carol = pay(after, &carol, 5, "to-carol");
+    let late = confirm(after, &to_carol, &[0, 1, 2, 4], "carol");
+    run_ok(
+        after,
+        with_confirmations("receive", "carol", &to_carol, &late),
+    );
+    assert_eq!(
+        ok_at(
+            after,
+            &["balance", "--data", &path("carol"), "--network", &network]
+        ),
+        (5 * ARX).to_string()
+    );
+
+    // Once the roster has expired, nothing is final until a new epoch.
+    let reason = refused_at(
+        T0 + 1_000_001,
+        &["balance", "--data", &path("carol"), "--network", &network],
+    );
+    assert!(reason.contains("expired"), "{reason}");
 }

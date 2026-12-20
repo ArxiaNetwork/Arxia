@@ -61,6 +61,11 @@ fn key_bytes(hex_key: &str) -> Option<[u8; 32]> {
 pub struct WitnessRoster {
     weights: BTreeMap<[u8; 32], u64>,
     total: u64,
+    /// The roster of the epoch before, while its overlap window runs.
+    previous: Option<alloc::boxed::Box<WitnessRoster>>,
+    /// Every earlier roster of the same chain, for checking what a
+    /// device recorded in its own storage under an epoch now past.
+    history: Vec<WitnessRoster>,
 }
 
 impl WitnessRoster {
@@ -86,7 +91,63 @@ impl WitnessRoster {
             }
             total = total.checked_add(weight).ok_or_else(invalid)?;
         }
-        Ok(Self { weights, total })
+        Ok(Self {
+            weights,
+            total,
+            previous: None,
+            history: Vec::new(),
+        })
+    }
+
+    /// This roster, with `previous` still counting beside it: the
+    /// roster of the epoch before, during the overlap window after a
+    /// roster change. A block is final if more than two thirds of either
+    /// roster confirmed it. The caller decides, from the roster
+    /// certificates and the clock, whether the window is still open.
+    /// Only one epoch back is kept: `previous`'s own predecessor is
+    /// dropped.
+    pub fn with_previous(mut self, mut previous: WitnessRoster) -> Self {
+        previous.previous = None;
+        previous.history.clear();
+        self.previous = Some(alloc::boxed::Box::new(previous));
+        self
+    }
+
+    /// This roster, with the rosters of every earlier epoch of the same
+    /// certificate chain. They never count for new confirmations: they
+    /// let a device reopen with settlements and reserves it recorded,
+    /// when they were final, under an epoch that has since passed (see
+    /// [`final_under_chain`]).
+    pub fn with_history(mut self, history: Vec<WitnessRoster>) -> Self {
+        self.history = history
+            .into_iter()
+            .map(|mut roster| {
+                roster.previous = None;
+                roster.history.clear();
+                roster
+            })
+            .collect();
+        self
+    }
+
+    /// The rosters of earlier epochs, oldest first.
+    pub fn history(&self) -> &[WitnessRoster] {
+        &self.history
+    }
+
+    /// The previous epoch's roster, if it still counts.
+    pub fn previous(&self) -> Option<&WitnessRoster> {
+        self.previous.as_deref()
+    }
+
+    /// Whether `key` is a witness of this roster or of the previous one
+    /// while it still counts.
+    pub fn recognises(&self, key: &[u8; 32]) -> bool {
+        self.weights.contains_key(key)
+            || self
+                .previous
+                .as_ref()
+                .is_some_and(|previous| previous.weights.contains_key(key))
     }
 
     /// Weight of `key`, if it is a witness.
@@ -223,7 +284,7 @@ pub fn counted(
         if confirmation.block_hash != block_hash
             || Some(confirmation.witness) == payer
             || kept.iter().any(|held| held.witness == confirmation.witness)
-            || roster.weight_of(&confirmation.witness).is_none()
+            || !roster.recognises(&confirmation.witness)
             || !confirmation.verifies()
         {
             continue;
@@ -233,7 +294,37 @@ pub fn counted(
     Ok(kept)
 }
 
+/// Whether `block` is final under `roster` now (see [`assess`]), or was
+/// final under one of the earlier rosters of its chain
+/// ([`WitnessRoster::with_history`]). This is for records a device
+/// takes back from its own storage; a confirmation set that arrives
+/// from elsewhere is judged by [`assess`] alone.
+///
+/// # Errors
+///
+/// As [`assess`].
+pub fn final_under_chain(
+    block: &Block,
+    confirmations: &[WitnessConfirmation],
+    roster: &WitnessRoster,
+) -> Result<bool, ArxiaError> {
+    if assess(block, confirmations, roster)?.is_final() {
+        return Ok(true);
+    }
+    for earlier in roster.history() {
+        if assess_one(block, confirmations, earlier)?.is_final() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Count the confirmations of `block` under `roster`.
+///
+/// When the roster carries the previous epoch's roster (see
+/// [`WitnessRoster::with_previous`]), the count under the current roster
+/// is returned unless it is not final and the count under the previous
+/// one is: then that one is returned, with the previous roster's total.
 ///
 /// # Errors
 ///
@@ -241,6 +332,24 @@ pub fn counted(
 /// not authentic. Confirmations never cause an error: the ones that do
 /// not count are ignored.
 pub fn assess(
+    block: &Block,
+    confirmations: &[WitnessConfirmation],
+    roster: &WitnessRoster,
+) -> Result<Settlement, ArxiaError> {
+    let current = assess_one(block, confirmations, roster)?;
+    if current.is_final() {
+        return Ok(current);
+    }
+    match roster.previous() {
+        Some(previous) => {
+            let earlier = assess_one(block, confirmations, previous)?;
+            Ok(if earlier.is_final() { earlier } else { current })
+        }
+        None => Ok(current),
+    }
+}
+
+fn assess_one(
     block: &Block,
     confirmations: &[WitnessConfirmation],
     roster: &WitnessRoster,

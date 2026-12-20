@@ -73,7 +73,7 @@ use crate::equivocation::EquivocationProof;
 use crate::issuance::{IssuanceCertificate, IssuancePolicy};
 use crate::reserve::ReserveCertificate;
 use crate::validation::verify_block;
-use crate::witness::{assess, counted, WitnessConfirmation, WitnessRoster};
+use crate::witness::{assess, counted, final_under_chain, WitnessConfirmation, WitnessRoster};
 use alloc::collections::{BTreeMap, BTreeSet};
 #[allow(unused_imports)]
 use alloc::{
@@ -203,6 +203,65 @@ impl Ledger {
             });
         }
         let kept = counted(block, confirmations, roster)?;
+        self.settlements.insert(block.hash.clone(), kept);
+        Ok(())
+    }
+
+    /// Take back a settlement this ledger recorded earlier, from its own
+    /// storage.
+    ///
+    /// It must be final under the roster now, or have been final under
+    /// an earlier epoch of the same roster chain
+    /// ([`WitnessRoster::with_history`]): a change of roster does not
+    /// undo a settlement, but a roster from elsewhere does not vouch for
+    /// it. The confirmations kept are those that name this block, verify,
+    /// come first from their witness, and come from a witness of any of
+    /// those rosters. A settlement that arrives from another device goes
+    /// through [`Ledger::add_settlement`].
+    ///
+    /// # Errors
+    ///
+    /// - [`WitnessFault::NoRoster`] if no roster is set.
+    /// - [`WitnessFault::NotFinal`] if it was never final under the
+    ///   chain, with the count under the roster now.
+    /// - Any error of [`verify_block`] if `block` is not authentic.
+    pub fn restore_settlement(
+        &mut self,
+        block: &Block,
+        confirmations: &[WitnessConfirmation],
+    ) -> Result<(), ArxiaError> {
+        let roster = self.roster.as_ref().ok_or(ArxiaError::Witness {
+            fault: WitnessFault::NoRoster,
+        })?;
+        if !final_under_chain(block, confirmations, roster)? {
+            let settlement = assess(block, confirmations, roster)?;
+            return Err(ArxiaError::Witness {
+                fault: WitnessFault::NotFinal {
+                    confirmed: settlement.confirmed_weight,
+                    total: settlement.total_weight,
+                },
+            });
+        }
+        let known = |key: &[u8; 32]| {
+            roster.recognises(key)
+                || roster
+                    .history()
+                    .iter()
+                    .any(|earlier| earlier.weight_of(key).is_some())
+        };
+        let mut kept: Vec<WitnessConfirmation> = Vec::new();
+        for confirmation in confirmations {
+            if hex::encode(confirmation.block_hash()) != block.hash
+                || kept
+                    .iter()
+                    .any(|held| held.witness() == confirmation.witness())
+                || !known(confirmation.witness())
+                || !confirmation.verifies()
+            {
+                continue;
+            }
+            kept.push(confirmation.clone());
+        }
         self.settlements.insert(block.hash.clone(), kept);
         Ok(())
     }
@@ -350,6 +409,33 @@ impl Ledger {
             fault: ReserveFault::NoRoster,
         })?;
         certificate.verify(roster)?;
+        self.insert_reserve(certificate)
+    }
+
+    /// Take back a reserve certificate this ledger accepted earlier, from
+    /// its own storage: its reserve block must be final under the roster
+    /// now or under an earlier epoch of the same chain (see
+    /// [`Ledger::restore_settlement`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`ReserveFault::NoRoster`] if no roster is set.
+    /// - [`WitnessFault::NotFinal`] if it was never final under the chain.
+    /// - [`ReserveFault::Conflict`] if another reserve is held for the
+    ///   same account.
+    pub fn restore_reserve(&mut self, certificate: &ReserveCertificate) -> Result<(), ArxiaError> {
+        let roster = self.roster.as_ref().ok_or(ArxiaError::Reserve {
+            fault: ReserveFault::NoRoster,
+        })?;
+        let (_, _, reserve) = certificate.blocks();
+        if !final_under_chain(reserve, certificate.confirmations(), roster)? {
+            // Report the count under the roster in force now.
+            certificate.verify(roster)?;
+        }
+        self.insert_reserve(certificate)
+    }
+
+    fn insert_reserve(&mut self, certificate: &ReserveCertificate) -> Result<(), ArxiaError> {
         if let Some(held) = self.reserves.get(certificate.account()) {
             if held.blocks().2.hash != certificate.blocks().2.hash {
                 return Err(ArxiaError::Reserve {

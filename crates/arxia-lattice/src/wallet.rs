@@ -157,8 +157,9 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// Any error of [`Ledger::add_issuance`], [`Ledger::add_reserve`],
-    /// [`Ledger::add_settlement`] or [`Ledger::add_block`].
+    /// Any error of [`Ledger::add_issuance`],
+    /// [`Ledger::restore_reserve`], [`Ledger::restore_settlement`] or
+    /// [`Ledger::add_block`].
     pub fn restore_with_config(
         seed: &[u8; 32],
         config: WalletConfig,
@@ -171,13 +172,16 @@ impl Wallet {
         for certificate in issuance {
             ledger.add_issuance(certificate)?;
         }
+        // Reserves and settlements come from this device's own storage:
+        // each must be final under the roster now or under an earlier
+        // epoch of its chain (see `Ledger::restore_settlement`).
         for certificate in reserves {
-            ledger.add_reserve(certificate)?;
+            ledger.restore_reserve(certificate)?;
         }
         // Before the replay: a settled block may be the first one held
         // for its account.
         for (block, confirmations) in settlements {
-            ledger.add_settlement(block, confirmations)?;
+            ledger.restore_settlement(block, confirmations)?;
         }
         Self::replay(seed, ledger, blocks)
     }
