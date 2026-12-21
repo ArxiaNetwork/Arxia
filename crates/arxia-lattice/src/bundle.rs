@@ -253,45 +253,7 @@ impl<S: StorageBackend> DurableWallet<S> {
     /// itself settled. Funds that rest on something else, such as a
     /// reserve, need [`DurableWallet::payment_bundle`].
     pub fn delta_bundle(&self, payment: &Block) -> Vec<Frame> {
-        let ledger = self.wallet().ledger();
-        let own = self.chain();
-        let settled = |block: &Block| ledger.settlement_for(&block.hash);
-        let end = own
-            .iter()
-            .position(|block| block.hash == payment.hash)
-            .unwrap_or(own.len());
-        let start = own[..end]
-            .iter()
-            .rposition(|block| settled(block).is_some())
-            .unwrap_or(0);
-
-        let mut frames = Vec::new();
-        let push_with_settlement = |frames: &mut Vec<Frame>, block: &Block| {
-            frames.push(Frame::Block(block.clone()));
-            if let Some(confirmations) = settled(block) {
-                frames.extend(confirmations.iter().cloned().map(Frame::Confirmation));
-            }
-        };
-        if start == 0 {
-            if let Some(certificate) = ledger.issuance_for(self.id()) {
-                frames.push(Frame::Issuance(certificate.clone()));
-            }
-        }
-        for block in &own[start..end] {
-            if let BlockType::Receive { source_hash } = &block.block_type {
-                if let Some(source) = ledger.find_block(source_hash) {
-                    push_with_settlement(&mut frames, source);
-                }
-            }
-            push_with_settlement(&mut frames, block);
-        }
-        for proof in ledger.equivocations() {
-            let (first, second) = proof.blocks();
-            frames.push(Frame::EquivocationBlock(first.clone()));
-            frames.push(Frame::EquivocationBlock(second.clone()));
-        }
-        frames.push(Frame::Payment(payment.clone()));
-        frames
+        delta_frames(self.wallet().ledger(), self.chain(), payment)
     }
 
     /// Take in the certificates and history blocks of a bundle, under
@@ -400,4 +362,54 @@ impl<S: StorageBackend> DurableWallet<S> {
             Err(_) => Err(fault(BundleFault::PaymentCount)),
         }
     }
+}
+
+/// The delta bundle for `payment`, the next block of the account whose
+/// blocks are `own` (oldest first, as `ledger` holds them), built from
+/// what `ledger` knows: the account's blocks since its last settled one,
+/// with that one's confirmations; for every payment received in that
+/// span, the SEND with the confirmations that settled it; equivocation
+/// proofs; then the payment. See [`DurableWallet::delta_bundle`].
+///
+/// A device that does not hold the account's key can build it, as long
+/// as its ledger holds the account's chain: this is how a watch-only
+/// wallet sends payments its cold signer signed ([`crate::cold`]).
+pub fn delta_frames(ledger: &crate::Ledger, own: &[Block], payment: &Block) -> Vec<Frame> {
+    let settled = |block: &Block| ledger.settlement_for(&block.hash);
+    let end = own
+        .iter()
+        .position(|block| block.hash == payment.hash)
+        .unwrap_or(own.len());
+    let start = own[..end]
+        .iter()
+        .rposition(|block| settled(block).is_some())
+        .unwrap_or(0);
+
+    let mut frames = Vec::new();
+    let push_with_settlement = |frames: &mut Vec<Frame>, block: &Block| {
+        frames.push(Frame::Block(block.clone()));
+        if let Some(confirmations) = settled(block) {
+            frames.extend(confirmations.iter().cloned().map(Frame::Confirmation));
+        }
+    };
+    if start == 0 {
+        if let Some(certificate) = ledger.issuance_for(&payment.account) {
+            frames.push(Frame::Issuance(certificate.clone()));
+        }
+    }
+    for block in &own[start..end] {
+        if let BlockType::Receive { source_hash } = &block.block_type {
+            if let Some(source) = ledger.find_block(source_hash) {
+                push_with_settlement(&mut frames, source);
+            }
+        }
+        push_with_settlement(&mut frames, block);
+    }
+    for proof in ledger.equivocations() {
+        let (first, second) = proof.blocks();
+        frames.push(Frame::EquivocationBlock(first.clone()));
+        frames.push(Frame::EquivocationBlock(second.clone()));
+    }
+    frames.push(Frame::Payment(payment.clone()));
+    frames
 }

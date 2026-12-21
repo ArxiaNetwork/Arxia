@@ -1205,3 +1205,225 @@ fn a_governed_roster_adds_a_witness_by_a_new_epoch() {
     );
     assert!(reason.contains("expired"), "{reason}");
 }
+
+/// Run the interactive cold signer with `input` typed on its keyboard.
+fn cold_signer(dir: &str, passphrase_file: &str, input: &str) -> String {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_offline_settlement"))
+        .args(["cold-signer", "--dir", dir])
+        .env("ARXIA_PASSPHRASE_FILE", passphrase_file)
+        .env("ARXIA_KDF_MEMORY_KIB", "1024")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn answer_in(screen: &str) -> String {
+    screen
+        .lines()
+        .find_map(|l| l.split("answer: ").nth(1))
+        .unwrap_or_else(|| panic!("no answer in:\n{screen}"))
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn a_payment_signed_on_a_cold_signer_settles_and_the_signer_keeps_its_high_water_mark() {
+    let world = World::new();
+    let alice = world.device("alice");
+    let bob = world.device("bob");
+    world.open("alice", &alice, Some(100 * ARX));
+    world.open("bob", &bob, None);
+
+    // The cold signer: an offline directory with a sealed seed.
+    let signer = world.path("signer");
+    let pass = world.path("signer.pass");
+    std::fs::write(&pass, "cold signer passphrase\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_offline_settlement"))
+        .args(["cold-init", "--dir", &signer])
+        .env("ARXIA_PASSPHRASE_FILE", &pass)
+        .env("ARXIA_KDF_MEMORY_KIB", "1024")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let printed = String::from_utf8_lossy(&output.stdout).to_string();
+    let mut lines = printed.lines();
+    let (code, carol) = (
+        lines.next().unwrap().to_string(),
+        lines.next().unwrap().to_string(),
+    );
+    assert_eq!(code.replace('-', "").len(), 55);
+    let seed_file = std::fs::read(Path::new(&signer).join("seed.sealed")).unwrap();
+    assert_eq!(seed_file.len(), 90);
+
+    // The watch-only device holds no key of Carol's.
+    let watch = world.path("watch");
+    ok(&["init", "--data", &watch]);
+    let w = |args: &[&str]| -> String {
+        let mut all = vec![
+            args[0],
+            "--data",
+            &watch,
+            "--network",
+            &world.network,
+            "--account",
+            &code,
+        ];
+        all.extend_from_slice(&args[1..]);
+        ok(&all)
+    };
+    let exchange = |request_args: &[&str]| -> (String, String) {
+        let printed = w(request_args);
+        let request = printed.lines().next().unwrap().to_string();
+        assert_eq!(request.replace('-', "").len(), 85);
+        let screen = cold_signer(&signer, &pass, &format!("{request}\ny\n"));
+        (request, answer_in(&screen))
+    };
+
+    // 1. Open.
+    let (request, answer) = exchange(&["watch-request", "--open", "yes"]);
+    assert_eq!(answer.replace('-', "").len(), 106);
+    let printed = w(&["watch-attach", "--request", &request, "--answer", &answer]);
+    assert!(
+        printed.starts_with(&format!("signed {carol} 1 ")),
+        "{printed}"
+    );
+
+    // 2. Alice pays Carol 20; the watch device takes it in, settled.
+    let to_carol = world.pay("alice", &carol, 20 * ARX, "alice-to-carol");
+    let (confirmations, _) = world.confirm(&to_carol, "carol");
+    let mut settle = vec![
+        "watch-settle",
+        "--data",
+        &watch,
+        "--network",
+        &world.network,
+        "--in",
+    ];
+    let to_carol_s = to_carol.to_string_lossy().to_string();
+    settle.push(&to_carol_s);
+    for c in &confirmations {
+        settle.extend(["--confirmation", c.as_str()]);
+    }
+    ok(&[
+        "ingest",
+        "--data",
+        &watch,
+        "--network",
+        &world.network,
+        "--in",
+        &to_carol_s,
+    ]);
+    ok(&settle);
+    let shown: serde_json::Value = serde_json::from_str(&w(&["watch-show"])).unwrap();
+    let incoming = shown["incoming"][0]["hash"].as_str().unwrap().to_string();
+    assert_eq!(shown["incoming"][0]["amount"], 20 * ARX);
+
+    // 3. Carol takes it in: a receive block signed on the cold signer.
+    let (request, answer) = exchange(&["watch-request", "--receive", &incoming]);
+    w(&["watch-attach", "--request", &request, "--answer", &answer]);
+
+    // 4. Carol pays Bob 4: signed cold, confirmed by the witnesses, credited.
+    let (pay_request, answer) = exchange(&[
+        "watch-request",
+        "--to",
+        &bob,
+        "--amount",
+        &(4 * ARX).to_string(),
+    ]);
+    let bundle = world.path("carol-to-bob");
+    w(&[
+        "watch-attach",
+        "--request",
+        &pay_request,
+        "--answer",
+        &answer,
+        "--out",
+        &bundle,
+    ]);
+    let (confirmations, reasons) = world.confirm(Path::new(&bundle), "bob");
+    assert_eq!(confirmations.len(), 3, "{reasons:?}");
+    world.receive("bob", Path::new(&bundle), &confirmations);
+    assert_eq!(world.balance("bob"), 4 * ARX);
+    let mut settle = vec![
+        "watch-settle",
+        "--data",
+        &watch,
+        "--network",
+        &world.network,
+        "--in",
+        &bundle,
+    ];
+    for c in &confirmations {
+        settle.extend(["--confirmation", c.as_str()]);
+    }
+    ok(&settle);
+    let shown: serde_json::Value = serde_json::from_str(&w(&["watch-show"])).unwrap();
+    assert_eq!(
+        (
+            shown["position"].as_u64(),
+            shown["balance"].as_u64(),
+            shown["settled_position"].as_u64()
+        ),
+        (Some(3), Some(16 * ARX), Some(3))
+    );
+    assert!(shown["incoming"].as_array().unwrap().is_empty());
+
+    // 5. The same request typed again is refused: position 3 is at the mark.
+    let screen = cold_signer(&signer, &pass, &format!("{pay_request}\ny\n"));
+    assert!(
+        screen.contains("refused: position 3 is at or below the high-water mark 3"),
+        "{screen}"
+    );
+    assert!(!screen.contains("answer:"));
+    // A mistyped code is caught, and "n" signs nothing.
+    let mut typo: Vec<char> = pay_request.chars().collect();
+    typo[3] = if typo[3] == 'Z' { 'Y' } else { 'Z' };
+    let typo: String = typo.into_iter().collect();
+    let screen = cold_signer(&signer, &pass, &format!("{typo}\n"));
+    assert!(screen.contains("error:"), "{screen}");
+    let next = w(&["watch-request", "--to", &bob, "--amount", "1"]);
+    let screen = cold_signer(
+        &signer,
+        &pass,
+        &format!("{}\nn\n", next.lines().next().unwrap()),
+    );
+    assert!(
+        screen.contains("not signed") && !screen.contains("answer:"),
+        "{screen}"
+    );
+
+    // 6. A signer restored from its seed signs nothing.
+    let restored = world.path("restored");
+    let output = Command::new(env!("CARGO_BIN_EXE_offline_settlement"))
+        .args(["cold-init", "--dir", &restored, "--seed", &"42".repeat(32)])
+        .env("ARXIA_PASSPHRASE_FILE", &pass)
+        .env("ARXIA_KDF_MEMORY_KIB", "1024")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let screen = cold_signer(
+        &restored,
+        &pass,
+        &format!("{}\ny\n", next.lines().next().unwrap()),
+    );
+    assert!(
+        screen.contains("LOCKED") && screen.contains("locked"),
+        "{screen}"
+    );
+}

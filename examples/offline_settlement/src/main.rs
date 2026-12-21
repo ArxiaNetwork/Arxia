@@ -59,6 +59,21 @@
 //! the new epoch's overlap window. `ARXIA_NOW` (Unix seconds) replaces
 //! the clock, for tests.
 //!
+//! Cold signing (see `arxia_lattice::cold`): an offline signer holds
+//! the key; a watch-only device holds the account's chain in its ledger
+//! and builds bundles. Codes are typed between them.
+//!
+//! ```text
+//! offline_settlement cold-init     --dir SIGNER [--seed HEX]        (ARXIA_PASSPHRASE_FILE required)
+//! offline_settlement cold-signer   --dir SIGNER                     (interactive: request in, answer out)
+//! offline_settlement watch-request --data DIR --network NET --account CODE
+//!                                  (--open yes | --to KEY --amount N | --receive HASH) [--timestamp UNIX]
+//! offline_settlement watch-attach  --data DIR --network NET --account CODE --request CODE --answer CODE [--out BUNDLE]
+//! offline_settlement watch-bundle  --data DIR --network NET --account CODE --position N --out BUNDLE
+//! offline_settlement watch-settle  --data DIR --network NET --in BUNDLE --confirmation FILE...
+//! offline_settlement watch-show    --data DIR --network NET --account CODE
+//! ```
+//!
 //! `proofs` and `ingest` print one line per frozen account:
 //! `frozen ACCOUNT NONCE`. `attest` is a witness's signed statement of
 //! when it last synced with a quorum (see [`attest`]).
@@ -95,6 +110,7 @@ use arxia_core::ArxiaError;
 use arxia_crypto::slh_dsa;
 use arxia_finality::witness::{receive_final, Witness, WitnessRoster};
 use arxia_lattice::bundle::{decode, encode, Frame};
+use arxia_lattice::cold::{self, ColdAnswer, ColdKind, ColdRequest, Head};
 use arxia_lattice::durable::KdfParams;
 use arxia_lattice::roster::{RosterBody, RosterCertificate, RosterChain, RosterWitness};
 use arxia_lattice::witness::WitnessConfirmation;
@@ -1014,6 +1030,403 @@ fn roster_show(flags: &Flags) -> Outcome<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- cold signing
+
+#[derive(Serialize, Deserialize)]
+struct SignerHead {
+    hash: String,
+    balance: u64,
+    position: u64,
+    timestamp: u64,
+}
+
+/// The cold signer's record: its account and its last signed block (the
+/// high-water mark). `head` is `None` for a signer restored from its seed.
+#[derive(Serialize, Deserialize)]
+struct SignerState {
+    account: String,
+    head: Option<SignerHead>,
+}
+
+impl SignerState {
+    fn head(&self) -> Option<Head> {
+        self.head.as_ref().map(|h| Head {
+            hash: h.hash.clone(),
+            balance: h.balance,
+            position: h.position,
+            timestamp: h.timestamp,
+        })
+    }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Outcome<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Create a cold signer in `--dir`: a new seed (or `--seed HEX`, which
+/// restores the key but not the record, so the signer stays locked),
+/// sealed under the passphrase in `ARXIA_PASSPHRASE_FILE`. Prints the
+/// account code and key.
+fn cold_init(flags: &Flags) -> Outcome<()> {
+    let dir = PathBuf::from(flags.one("dir")?);
+    fs::create_dir_all(&dir)?;
+    let sealed_path = dir.join("seed.sealed");
+    if sealed_path.exists() {
+        return Err(format!("{} already exists", sealed_path.display()).into());
+    }
+    let passphrase = passphrase()?.ok_or("a cold signer needs ARXIA_PASSPHRASE_FILE")?;
+    let restored = flags.optional("seed")?.map(key_from_hex).transpose()?;
+    let seed = restored.unwrap_or_else(random32);
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&random32()[..16]);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&random32()[..12]);
+    let record = arxia_crypto::sealed::seal_seed(&seed, &passphrase, kdf_params()?, salt, nonce)
+        .map_err(|e| format!("{e:?}"))?;
+    write_private(&sealed_path, &record)?;
+    let account = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    let state = SignerState {
+        account: hex::encode(account),
+        head: if restored.is_some() {
+            None
+        } else {
+            Some(SignerHead {
+                hash: String::new(),
+                balance: 0,
+                position: 0,
+                timestamp: 0,
+            })
+        },
+    };
+    write_private(
+        &dir.join("signer.json"),
+        serde_json::to_string_pretty(&state)?.as_bytes(),
+    )?;
+    println!("{}", cold::account_code(&account));
+    println!("{}", hex::encode(account));
+    Ok(())
+}
+
+/// The cold signer, interactive: it reads a request code, shows what it
+/// asks, signs only after `y`, records the new high-water mark, then
+/// shows the answer code. An empty line or end of input quits.
+fn cold_signer(flags: &Flags) -> Outcome<()> {
+    use std::io::{BufRead, Write};
+    let dir = PathBuf::from(flags.one("dir")?);
+    let passphrase = passphrase()?.ok_or("a cold signer needs ARXIA_PASSPHRASE_FILE")?;
+    let seed = arxia_crypto::sealed::open_seed(&fs::read(dir.join("seed.sealed"))?, &passphrase)
+        .map_err(|e| format!("the seed does not open: {e:?}"))?;
+    let key = SigningKey::from_bytes(&seed);
+    let state_path = dir.join("signer.json");
+    let mut state: SignerState = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    if state.account != hex::encode(key.verifying_key().to_bytes()) {
+        return Err("signer.json belongs to another key".into());
+    }
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut out = std::io::stdout();
+    match state.head() {
+        Some(h) => println!(
+            "cold signer for {}: position {}, balance {}",
+            cold::account_code(&key.verifying_key().to_bytes()),
+            h.position,
+            h.balance
+        ),
+        None => println!("cold signer LOCKED: restored from seed, no high-water mark"),
+    }
+    loop {
+        print!("request> ");
+        out.flush()?;
+        let Some(line) = lines.next() else { break };
+        let line = line?;
+        if line.trim().is_empty() {
+            break;
+        }
+        let request = match ColdRequest::from_code(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("error: {e}");
+                continue;
+            }
+        };
+        let head = state.head();
+        // Check before asking, so a refused request is never offered.
+        let account = key.verifying_key().to_bytes();
+        if let Err(e) = head
+            .as_ref()
+            .ok_or(cold::ColdError::Locked)
+            .and_then(|h| cold::rebuild(&account, h, &request))
+        {
+            println!("error: {e}");
+            continue;
+        }
+        print!(
+            "sign: {} at position {}? [y/N] ",
+            cold::describe(&request),
+            request.position
+        );
+        out.flush()?;
+        let yes = lines
+            .next()
+            .transpose()?
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("y"));
+        if !yes {
+            println!("not signed");
+            continue;
+        }
+        let (answer, block, next) = match cold::sign_request(&key, head.as_ref(), &request) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("error: {e}");
+                continue;
+            }
+        };
+        // The high-water mark is on storage before the answer is shown.
+        state.head = Some(SignerHead {
+            hash: next.hash,
+            balance: next.balance,
+            position: next.position,
+            timestamp: next.timestamp,
+        });
+        write_private(
+            &state_path,
+            serde_json::to_string_pretty(&state)?.as_bytes(),
+        )?;
+        println!(
+            "signed block {} (position {}, balance {})",
+            &block.hash[..16],
+            block.nonce,
+            block.balance
+        );
+        println!("answer: {}", answer.to_code());
+    }
+    Ok(())
+}
+
+fn watched_account(flags: &Flags) -> Outcome<[u8; 32]> {
+    let text = flags.one("account")?;
+    if text.len() == 64 {
+        if let Ok(key) = key_from_hex(text) {
+            return Ok(key);
+        }
+    }
+    Ok(cold::read_account_code(text)?)
+}
+
+fn watched_head(wallet: &Device, account: &[u8; 32]) -> Head {
+    wallet
+        .wallet()
+        .ledger()
+        .get_chain(&hex::encode(account))
+        .and_then(|chain| chain.last())
+        .map(Head::after)
+        .unwrap_or_else(Head::empty)
+}
+
+/// Print the request code for the next block of the watched account.
+fn watch_request(flags: &Flags) -> Outcome<()> {
+    let (wallet, _network) = device(flags)?;
+    let account = watched_account(flags)?;
+    let head = watched_head(&wallet, &account);
+    let timestamp: u32 = match flags.optional("timestamp")? {
+        Some(t) => t.parse()?,
+        None => now()?,
+    };
+    // Arxia stores milliseconds; never go back before the last block.
+    let timestamp = timestamp.max(u32::try_from(head.timestamp.div_ceil(1000))?);
+    let previous = if head.hash.is_empty() {
+        [0u8; 4]
+    } else {
+        let p = key_from_hex(&head.hash)?;
+        [p[0], p[1], p[2], p[3]]
+    };
+    let next = u32::try_from(head.position + 1)?;
+    let request = if flags.optional("open")?.is_some() {
+        ColdRequest {
+            kind: ColdKind::Open,
+            position: 1,
+            amount: 0,
+            timestamp,
+            field: [0; 32],
+            previous: [0; 4],
+        }
+    } else if let Some(source) = flags.optional("receive")? {
+        let send = wallet
+            .wallet()
+            .ledger()
+            .find_block(source)
+            .ok_or("this device does not hold that payment")?
+            .clone();
+        let BlockType::Send {
+            destination,
+            amount,
+        } = &send.block_type
+        else {
+            return Err("that block is not a payment".into());
+        };
+        if *destination != hex::encode(account) {
+            return Err("that payment is not to the watched account".into());
+        }
+        ColdRequest {
+            kind: ColdKind::Receive,
+            position: next,
+            amount: *amount,
+            timestamp,
+            field: key_from_hex(&send.hash)?,
+            previous,
+        }
+    } else {
+        ColdRequest {
+            kind: ColdKind::Send,
+            position: next,
+            amount: flags.amount()?,
+            timestamp,
+            field: key_from_hex(flags.one("to")?)?,
+            previous,
+        }
+    };
+    // Refuse here what the signer would refuse.
+    cold::rebuild(&account, &head, &request)?;
+    println!("{}", request.to_code());
+    println!(
+        "{} at position {}",
+        cold::describe(&request),
+        request.position
+    );
+    Ok(())
+}
+
+/// Attach the signer's answer to the block of the request, check it, and
+/// take it into this device's ledger. For a payment, also write the
+/// bundle to send to witnesses (`--out`).
+fn watch_attach(flags: &Flags) -> Outcome<()> {
+    let (mut wallet, _network) = device(flags)?;
+    let account = watched_account(flags)?;
+    let request = ColdRequest::from_code(flags.one("request")?)?;
+    let answer = ColdAnswer::from_code(flags.one("answer")?)?;
+    let head = watched_head(&wallet, &account);
+    let block = answer.attach(cold::rebuild(&account, &head, &request)?)?;
+    wallet.ingest(&block)?;
+    if request.kind == ColdKind::Send {
+        let chain = wallet
+            .wallet()
+            .ledger()
+            .get_chain(&block.account)
+            .cloned()
+            .unwrap_or_default();
+        let frames = arxia_lattice::bundle::delta_frames(wallet.wallet().ledger(), &chain, &block);
+        fs::write(flags.one("out")?, encode(&frames)?)?;
+    }
+    println!("signed {} {} {}", block.account, block.nonce, block.hash);
+    Ok(())
+}
+
+/// Write the bundle for the watched account's payment at `--position`
+/// again (to retry sending it).
+fn watch_bundle(flags: &Flags) -> Outcome<()> {
+    let (wallet, _network) = device(flags)?;
+    let account = hex::encode(watched_account(flags)?);
+    let position: u64 = flags.one("position")?.parse()?;
+    let ledger = wallet.wallet().ledger();
+    let chain = ledger.get_chain(&account).cloned().unwrap_or_default();
+    let block = chain
+        .iter()
+        .find(|b| b.nonce == position)
+        .ok_or("no block at that position")?;
+    if !matches!(block.block_type, BlockType::Send { .. }) {
+        return Err("the block at that position is not a payment".into());
+    }
+    fs::write(
+        flags.one("out")?,
+        encode(&arxia_lattice::bundle::delta_frames(ledger, &chain, block))?,
+    )?;
+    Ok(())
+}
+
+/// Record that the watched account's payment in `--in` was settled by
+/// the confirmations given.
+fn watch_settle(flags: &Flags) -> Outcome<()> {
+    let (mut wallet, _network) = device(flags)?;
+    let payment = decode(&fs::read(flags.one("in")?)?)?
+        .into_iter()
+        .find_map(|frame| match frame {
+            Frame::Payment(block) => Some(block),
+            _ => None,
+        })
+        .ok_or("the bundle holds no payment")?;
+    wallet.ingest_settlement(&payment, &confirmation_files(flags)?)?;
+    println!("settled {} {}", payment.nonce, payment.hash);
+    Ok(())
+}
+
+/// The watched account as JSON: position, balance, last settled
+/// position, and payments to it this device holds but the account has
+/// not taken in yet.
+fn watch_show(flags: &Flags) -> Outcome<()> {
+    let (wallet, _network) = device(flags)?;
+    let account = watched_account(flags)?;
+    let account_hex = hex::encode(account);
+    let ledger = wallet.wallet().ledger();
+    let chain = ledger.get_chain(&account_hex).cloned().unwrap_or_default();
+    let head = watched_head(&wallet, &account);
+    let received: Vec<String> = chain
+        .iter()
+        .filter_map(|b| match &b.block_type {
+            BlockType::Receive { source_hash } => Some(source_hash.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut incoming = Vec::new();
+    for (from, blocks) in &ledger.chains {
+        for b in blocks {
+            if let BlockType::Send {
+                destination,
+                amount,
+            } = &b.block_type
+            {
+                if *destination == account_hex && !received.contains(&b.hash) {
+                    incoming.push(serde_json::json!({
+                        "hash": b.hash, "amount": amount, "from": from,
+                        "settled": ledger.settlement_for(&b.hash).is_some(),
+                    }));
+                }
+            }
+        }
+    }
+    let settled = chain
+        .iter()
+        .rev()
+        .find(|b| ledger.settlement_for(&b.hash).is_some())
+        .map(|b| b.nonce);
+    println!(
+        "{}",
+        serde_json::json!({
+            "account": account_hex,
+            "account_code": cold::account_code(&account),
+            "position": head.position,
+            "balance": head.balance,
+            "head": head.hash,
+            "settled_position": settled,
+            "incoming": incoming,
+        })
+    );
+    Ok(())
+}
+
 /// Dispatch one command line.
 pub fn run(args: &[String]) -> Outcome<()> {
     let (command, rest) = args.split_first().ok_or("a command is required")?;
@@ -1040,6 +1453,13 @@ pub fn run(args: &[String]) -> Outcome<()> {
         "roster-add" => roster_add(&flags),
         "roster-export" => roster_export(&flags),
         "roster-show" => roster_show(&flags),
+        "cold-init" => cold_init(&flags),
+        "cold-signer" => cold_signer(&flags),
+        "watch-request" => watch_request(&flags),
+        "watch-attach" => watch_attach(&flags),
+        "watch-bundle" => watch_bundle(&flags),
+        "watch-settle" => watch_settle(&flags),
+        "watch-show" => watch_show(&flags),
         other => Err(format!("unknown command '{other}'").into()),
     }
 }

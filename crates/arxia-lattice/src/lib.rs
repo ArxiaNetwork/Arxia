@@ -12,6 +12,7 @@ extern crate alloc;
 pub mod block;
 pub mod bundle;
 pub mod chain;
+pub mod cold;
 pub mod durable;
 pub mod equivocation;
 pub mod issuance;
