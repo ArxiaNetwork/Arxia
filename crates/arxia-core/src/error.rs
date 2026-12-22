@@ -588,6 +588,33 @@ pub enum WitnessFault {
     /// not 32 bytes of hex.
     #[error("the confirmation could not be decoded")]
     Undecodable,
+    /// A roster certificate does not decode, or a field is out of range.
+    #[error("the roster certificate is malformed")]
+    CertificateMalformed,
+    /// A roster certificate is not signed by enough distinct keys of the
+    /// governance set that must sign it.
+    #[error("the roster certificate has {valid} valid governance signatures, {needed} needed")]
+    CertificateSignatures {
+        /// Distinct valid signatures from the governance set.
+        valid: usize,
+        /// Signatures the governance set requires.
+        needed: usize,
+    },
+    /// A roster certificate does not follow the one before it: another
+    /// network, an epoch out of sequence, a wrong previous hash, an
+    /// earlier start, or a genesis certificate that is not the trusted one.
+    #[error("the roster certificate does not follow the chain")]
+    ChainBroken,
+    /// No roster certificate of the chain has started yet.
+    #[error("no roster epoch has started yet")]
+    RosterNotYetValid,
+    /// The current roster certificate has passed its expiry, and no later
+    /// one is known. Nothing is final under an expired roster.
+    #[error("the roster of epoch {epoch} expired")]
+    RosterExpired {
+        /// Epoch of the expired roster.
+        epoch: u32,
+    },
 }
 
 /// The specific fault behind an [`ArxiaError::Issuance`].
@@ -631,6 +658,22 @@ pub enum IssuanceFault {
     /// The bytes do not decode into a certificate.
     #[error("the certificate could not be decoded")]
     Undecodable,
+    /// An Ed25519 issuance certificate offered under a roster epoch
+    /// that has set the post-quantum cutoff.
+    #[error("Ed25519 issuance certificates are refused after the post-quantum cutoff")]
+    Ed25519AfterCutoff,
+    /// After the post-quantum cutoff, a block of an account whose
+    /// balance was issued under Ed25519 and that no hybrid checkpoint
+    /// covers.
+    #[error("this account was issued under Ed25519 and no hybrid checkpoint covers it")]
+    NotCovered,
+    /// A post-quantum issuance certificate names an epoch whose issuer
+    /// set this device does not know.
+    #[error("no issuer set known for epoch {epoch}")]
+    UnknownEpoch {
+        /// The epoch the certificate names.
+        epoch: u32,
+    },
 }
 
 /// The specific fault behind an [`ArxiaError::Storage`].
@@ -724,6 +767,13 @@ pub enum StorageFault {
     /// written from: wrong length, or content the decoder refuses.
     #[error("a stored record could not be decoded")]
     RecordUndecodable,
+    /// The signing seed is sealed under a passphrase and none was given.
+    #[error("the signing seed is encrypted; a passphrase is required")]
+    SeedLocked,
+    /// The passphrase does not open the sealed signing seed, or the
+    /// record was altered.
+    #[error("the passphrase does not open the signing seed")]
+    SeedPassphrase,
 
     /// A write failed after the in-memory state had advanced. The
     /// holder of the store must reopen it from storage before doing

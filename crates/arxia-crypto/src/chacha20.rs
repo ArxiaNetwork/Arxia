@@ -1,52 +1,78 @@
 //! ChaCha20-Poly1305 authenticated encryption for local data protection.
 //!
-//! # Status — NOT IMPLEMENTED
+//! Used to keep a wallet's signing seed encrypted at rest (see
+//! [`crate::sealed`]). A thin wrapper over the RustCrypto
+//! `chacha20poly1305` crate (RFC 8439): 32-byte key, 12-byte nonce,
+//! 16-byte tag appended to the ciphertext.
 //!
-//! Reserved for milestones M12–M18 (local-wallet-at-rest encryption
-//! on mobile devices and ESP32 flash storage). The public `encrypt`
-//! and `decrypt` functions currently return [`Unimplemented`] and
-//! never touch their inputs.
+//! A nonce must never be used twice with the same key. Callers that
+//! encrypt more than once under one key must track nonces; the sealed
+//! seed derives a fresh key from a fresh salt every time it is sealed.
 //!
-//! Pre-fix these functions were panic-on-call stubs (the standard
-//! `todo` macro) — CRIT-002 in the security review. A caller
-//! who force-routed a payload onto an encrypted path could crash the
-//! process. Replacing the panic with an explicit `Err(Unimplemented)`
-//! surfaces the unimplemented state to the type system, so downstream
-//! callers are forced to handle it at compile time (via `?` or
-//! `match`) rather than encountering it at runtime.
+//! Previously these functions returned `Err(Unimplemented)` (and
+//! before that panicked: CRIT-002 in the security review).
 
 use alloc::vec::Vec;
 
-use crate::Unimplemented;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
-/// Encrypt data with ChaCha20-Poly1305.
-///
-/// # Status
-///
-/// Always returns `Err(Unimplemented)` until the ChaCha20-Poly1305
-/// scheme is wired through `chacha20poly1305` or an equivalent
-/// audited crate. Do NOT ship any caller that silently treats this
-/// as best-effort.
-pub fn encrypt(
-    _key: &[u8; 32],
-    _nonce: &[u8; 12],
-    _plaintext: &[u8],
-) -> Result<Vec<u8>, Unimplemented> {
-    Err(Unimplemented)
+/// Encryption or authentication failed: wrong key, wrong nonce,
+/// altered ciphertext or altered associated data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AeadError;
+
+impl core::fmt::Display for AeadError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("authenticated encryption failed")
+    }
 }
 
-/// Decrypt data with ChaCha20-Poly1305.
+/// Encrypt `plaintext`, authenticating `aad` with it. Returns the
+/// ciphertext followed by the 16-byte tag.
 ///
-/// # Status
+/// # Errors
 ///
-/// Always returns `Err(Unimplemented)` — see module docs and
-/// [`encrypt`].
+/// [`AeadError`] if the input is too long for the cipher.
+pub fn encrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, AeadError> {
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
+    cipher
+        .encrypt(
+            &Nonce::from(*nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| AeadError)
+}
+
+/// Decrypt and authenticate `ciphertext` (with its tag) and `aad`.
+///
+/// # Errors
+///
+/// [`AeadError`] if the tag does not verify.
 pub fn decrypt(
-    _key: &[u8; 32],
-    _nonce: &[u8; 12],
-    _ciphertext: &[u8],
-) -> Result<Vec<u8>, Unimplemented> {
-    Err(Unimplemented)
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, AeadError> {
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
+    cipher
+        .decrypt(
+            &Nonce::from(*nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| AeadError)
 }
 
 #[cfg(test)]
@@ -54,39 +80,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_chacha20_encrypt_returns_unimplemented_instead_of_panic() {
-        let key = [0u8; 32];
-        let nonce = [0u8; 12];
-        let plaintext = b"anything";
-        // Pre-CRIT-002-fix this panicked via the `todo` macro. Post-
-        // fix it returns Err(Unimplemented) — a type-level signal the
-        // caller must handle.
-        assert_eq!(encrypt(&key, &nonce, plaintext), Err(Unimplemented));
-    }
-
-    #[test]
-    fn test_chacha20_decrypt_returns_unimplemented_instead_of_panic() {
-        let key = [0u8; 32];
-        let nonce = [0u8; 12];
-        let ciphertext = b"anything";
-        assert_eq!(decrypt(&key, &nonce, ciphertext), Err(Unimplemented));
-    }
-
-    /// Grep-guard regression test (CRIT-002): the current source of
-    /// this file MUST NOT contain a panicking stub invocation of
-    /// the `todo` macro, because a future refactor could otherwise
-    /// silently reintroduce the panic-path that the audit flagged.
-    /// If you are seeing this test fail, someone re-added a
-    /// panicking stub here — use `Err(Unimplemented)` instead.
-    #[test]
-    fn test_chacha20_source_has_no_todo_panic() {
-        let src = include_str!("chacha20.rs");
-        // Build the forbidden needle at runtime so this very file
-        // does not self-match.
-        let needle = concat!("todo", "!(");
-        assert!(
-            !src.contains(needle),
-            "chacha20.rs must not contain a panicking-stub invocation"
+    fn round_trip_and_tag() {
+        let key = [7u8; 32];
+        let nonce = [9u8; 12];
+        let ciphertext = encrypt(&key, &nonce, b"seed bytes", b"header").unwrap();
+        assert_eq!(ciphertext.len(), 10 + 16);
+        assert_eq!(
+            decrypt(&key, &nonce, &ciphertext, b"header").unwrap(),
+            b"seed bytes"
         );
+    }
+
+    #[test]
+    fn any_change_is_refused() {
+        let key = [7u8; 32];
+        let nonce = [9u8; 12];
+        let ciphertext = encrypt(&key, &nonce, b"seed bytes", b"header").unwrap();
+        let mut altered = ciphertext.clone();
+        altered[0] ^= 1;
+        assert_eq!(decrypt(&key, &nonce, &altered, b"header"), Err(AeadError));
+        assert_eq!(
+            decrypt(&key, &nonce, &ciphertext, b"Header"),
+            Err(AeadError)
+        );
+        assert_eq!(
+            decrypt(&[8u8; 32], &nonce, &ciphertext, b"header"),
+            Err(AeadError)
+        );
+        assert_eq!(
+            decrypt(&key, &[0u8; 12], &ciphertext, b"header"),
+            Err(AeadError)
+        );
+    }
+
+    /// RFC 8439, section 2.8.2: the AEAD test vector.
+    #[test]
+    fn rfc8439_vector() {
+        let key: [u8; 32] = core::array::from_fn(|i| 0x80 + i as u8);
+        let nonce = [
+            0x07, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        ];
+        let aad = [
+            0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+        ];
+        let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let out = encrypt(&key, &nonce, plaintext, &aad).unwrap();
+        let (ciphertext, tag) = out.split_at(out.len() - 16);
+        assert_eq!(
+            hex::encode(&ciphertext[..16]),
+            "d31a8d34648e60db7b86afbc53ef7ec2"
+        );
+        assert_eq!(hex::encode(tag), "1ae10b594f09e26a7e902ecbd0600691");
     }
 }

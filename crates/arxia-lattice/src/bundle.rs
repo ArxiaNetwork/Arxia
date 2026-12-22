@@ -17,6 +17,23 @@
 //! | 4 | witness confirmation, 128 bytes |
 //! | 5 | block of a reserve certificate: funding, opening, reserve, in that order |
 //! | 6 | block of an equivocation proof; the two blocks of a pair follow each other |
+//! | 7 | chunk of the ML-DSA half of the hybrid confirmation just before it |
+//! | 8 | chunk of a post-quantum issuance certificate ([`PqIssuanceCertificate::to_bytes`]) |
+//!
+//! # Post-quantum items in chunks
+//!
+//! An ML-DSA-44 signature (2,420 bytes) and an SLH-DSA issuance
+//! certificate (about 16 KB) don't fit one frame, so they travel as runs
+//! of chunk frames, each still within one radio packet. A chunk's
+//! payload is a sequence number (0, 1, 2, ...) and up to
+//! [`CHUNK_LEN`] bytes. A run starts at sequence 0 and ends at the
+//! first frame that does not continue it.
+//!
+//! - A run of tag 7 follows the tag 4 frame of a hybrid confirmation.
+//!   Joined, it is the witness key (32), the block hash (32), and the
+//!   ML-DSA signature, and the key and hash must be the confirmation's:
+//!   2,484 bytes in 11 frames.
+//! - A run of tag 8 is one post-quantum issuance certificate.
 //!
 //! A reserve certificate takes three frames of tag 5; its
 //! confirmations travel as frames of tag 4 like any other. An
@@ -36,7 +53,7 @@
 use crate::block::{Block, BlockType};
 use crate::durable::DurableWallet;
 use crate::equivocation::EquivocationProof;
-use crate::issuance::IssuanceCertificate;
+use crate::issuance::{IssuanceCertificate, PqIssuanceCertificate};
 use crate::reserve::ReserveCertificate;
 use crate::serialization::{from_compact_bytes, to_compact_bytes};
 use crate::witness::{counted, WitnessConfirmation};
@@ -64,6 +81,53 @@ const TAG_PAYMENT: u8 = 3;
 const TAG_CONFIRMATION: u8 = 4;
 const TAG_RESERVE_BLOCK: u8 = 5;
 const TAG_EQUIVOCATION_BLOCK: u8 = 6;
+const TAG_PQ_SIGNATURE_CHUNK: u8 = 7;
+const TAG_PQ_ISSUANCE_CHUNK: u8 = 8;
+
+/// Largest piece of a post-quantum item in one chunk frame: a frame,
+/// less its tag, length and sequence number.
+pub const CHUNK_LEN: usize = MAX_FRAME_LEN - 3;
+
+/// Encode `data` as a run of chunk frames with `tag`.
+fn chunks(tag: u8, data: &[u8]) -> Result<Vec<u8>, ArxiaError> {
+    if data.is_empty() || data.len() > 256 * CHUNK_LEN {
+        return Err(fault(BundleFault::TooLong));
+    }
+    let mut out = Vec::with_capacity(data.len() + data.len() / CHUNK_LEN * 3 + 3);
+    for (sequence, part) in data.chunks(CHUNK_LEN).enumerate() {
+        out.push(tag);
+        // Bounded by CHUNK_LEN + 1 < 256 and by the 256-chunk check above.
+        out.push((part.len() + 1) as u8);
+        out.push(sequence as u8);
+        out.extend_from_slice(part);
+    }
+    Ok(out)
+}
+
+/// Read the run of chunk frames with `tag` at the start of `bytes`, if
+/// one starts there. Returns the joined data and the bytes taken.
+fn read_chunks(tag: u8, bytes: &[u8]) -> Result<Option<(Vec<u8>, usize)>, ArxiaError> {
+    let mut data = Vec::new();
+    let mut taken = 0;
+    let mut expected = 0u16;
+    while let [t, length, rest @ ..] = &bytes[taken..] {
+        let length = usize::from(*length);
+        if *t != tag || length < 2 {
+            break;
+        }
+        let payload = rest.get(..length).ok_or(fault(BundleFault::Truncated))?;
+        if u16::from(payload[0]) != expected {
+            break;
+        }
+        data.extend_from_slice(&payload[1..]);
+        taken += 2 + length;
+        expected += 1;
+        if expected == 256 {
+            break;
+        }
+    }
+    Ok((taken > 0).then_some((data, taken)))
+}
 
 fn fault(fault: BundleFault) -> ArxiaError {
     ArxiaError::Bundle { fault }
@@ -74,6 +138,8 @@ fn fault(fault: BundleFault) -> ArxiaError {
 pub enum Frame {
     /// An issuance certificate.
     Issuance(IssuanceCertificate),
+    /// A post-quantum issuance certificate (a run of chunk frames).
+    PqIssuance(PqIssuanceCertificate),
     /// A block of the history the receiver replays.
     Block(Block),
     /// The payment block.
@@ -93,8 +159,31 @@ impl Frame {
     ///
     /// Any error of [`to_compact_bytes`]; [`BundleFault::TooLong`] if
     /// the payload does not fit a frame.
+    ///
+    /// A hybrid confirmation is its tag 4 frame followed by the chunks
+    /// of its ML-DSA half; a post-quantum issuance certificate is a run
+    /// of chunks.
     pub fn to_bytes(&self) -> Result<Vec<u8>, ArxiaError> {
+        match self {
+            Self::PqIssuance(certificate) => {
+                return chunks(TAG_PQ_ISSUANCE_CHUNK, &certificate.to_bytes());
+            }
+            Self::Confirmation(confirmation) => {
+                if let Some(signature) = confirmation.pq_signature() {
+                    let mut out =
+                        Self::Confirmation(confirmation.clone().without_pq()).to_bytes()?;
+                    let mut half = Vec::with_capacity(64 + signature.len());
+                    half.extend_from_slice(confirmation.witness());
+                    half.extend_from_slice(confirmation.block_hash());
+                    half.extend_from_slice(signature);
+                    out.extend(chunks(TAG_PQ_SIGNATURE_CHUNK, &half)?);
+                    return Ok(out);
+                }
+            }
+            _ => {}
+        }
         let (tag, payload) = match self {
+            Self::PqIssuance(_) => return Err(fault(BundleFault::TooLong)),
             Self::Issuance(certificate) => (TAG_ISSUANCE, certificate.to_bytes()),
             Self::Block(block) => (TAG_BLOCK, to_compact_bytes(block)?),
             Self::Payment(block) => (TAG_PAYMENT, to_compact_bytes(block)?),
@@ -128,9 +217,19 @@ impl Frame {
         let [tag, length, rest @ ..] = bytes else {
             return Err(fault(BundleFault::Truncated));
         };
+        let bad_payload = |_| fault(BundleFault::Payload);
+        if *tag == TAG_PQ_ISSUANCE_CHUNK {
+            let (data, taken) =
+                read_chunks(TAG_PQ_ISSUANCE_CHUNK, bytes)?.ok_or(fault(BundleFault::Payload))?;
+            let certificate = PqIssuanceCertificate::from_bytes(&data).map_err(bad_payload)?;
+            return Ok((Self::PqIssuance(certificate), taken));
+        }
+        if *tag == TAG_PQ_SIGNATURE_CHUNK {
+            // A run of ML-DSA chunks with no confirmation before it.
+            return Err(fault(BundleFault::Payload));
+        }
         let length = usize::from(*length);
         let payload = rest.get(..length).ok_or(fault(BundleFault::Truncated))?;
-        let bad_payload = |_| fault(BundleFault::Payload);
         let frame = match *tag {
             TAG_ISSUANCE => {
                 Self::Issuance(IssuanceCertificate::from_bytes(payload).map_err(bad_payload)?)
@@ -148,7 +247,20 @@ impl Frame {
             }
             _ => return Err(fault(BundleFault::UnknownTag)),
         };
-        Ok((frame, length + 2))
+        let taken = length + 2;
+        if let Self::Confirmation(confirmation) = &frame {
+            if let Some((half, run)) = read_chunks(TAG_PQ_SIGNATURE_CHUNK, &bytes[taken..])? {
+                if half.len() != 64 + arxia_crypto::ml_dsa::SIGNATURE_LEN
+                    || half[..32] != confirmation.witness()[..]
+                    || half[32..64] != confirmation.block_hash()[..]
+                {
+                    return Err(fault(BundleFault::Payload));
+                }
+                let hybrid = confirmation.clone().with_pq_signature(half[64..].to_vec());
+                return Ok((Self::Confirmation(hybrid), taken + run));
+            }
+        }
+        Ok((frame, taken))
     }
 }
 
@@ -201,6 +313,13 @@ impl<S: StorageBackend> DurableWallet<S> {
             .cloned()
             .map(Frame::Issuance)
             .collect();
+        frames.extend(
+            self.wallet()
+                .ledger()
+                .pq_issuances()
+                .cloned()
+                .map(Frame::PqIssuance),
+        );
         let ledger = self.wallet().ledger();
         for certificate in ledger.reserves() {
             let (funding, opening, reserve) = certificate.blocks();
@@ -253,45 +372,7 @@ impl<S: StorageBackend> DurableWallet<S> {
     /// itself settled. Funds that rest on something else, such as a
     /// reserve, need [`DurableWallet::payment_bundle`].
     pub fn delta_bundle(&self, payment: &Block) -> Vec<Frame> {
-        let ledger = self.wallet().ledger();
-        let own = self.chain();
-        let settled = |block: &Block| ledger.settlement_for(&block.hash);
-        let end = own
-            .iter()
-            .position(|block| block.hash == payment.hash)
-            .unwrap_or(own.len());
-        let start = own[..end]
-            .iter()
-            .rposition(|block| settled(block).is_some())
-            .unwrap_or(0);
-
-        let mut frames = Vec::new();
-        let push_with_settlement = |frames: &mut Vec<Frame>, block: &Block| {
-            frames.push(Frame::Block(block.clone()));
-            if let Some(confirmations) = settled(block) {
-                frames.extend(confirmations.iter().cloned().map(Frame::Confirmation));
-            }
-        };
-        if start == 0 {
-            if let Some(certificate) = ledger.issuance_for(self.id()) {
-                frames.push(Frame::Issuance(certificate.clone()));
-            }
-        }
-        for block in &own[start..end] {
-            if let BlockType::Receive { source_hash } = &block.block_type {
-                if let Some(source) = ledger.find_block(source_hash) {
-                    push_with_settlement(&mut frames, source);
-                }
-            }
-            push_with_settlement(&mut frames, block);
-        }
-        for proof in ledger.equivocations() {
-            let (first, second) = proof.blocks();
-            frames.push(Frame::EquivocationBlock(first.clone()));
-            frames.push(Frame::EquivocationBlock(second.clone()));
-        }
-        frames.push(Frame::Payment(payment.clone()));
-        frames
+        delta_frames(self.wallet().ledger(), self.chain(), payment)
     }
 
     /// Take in the certificates and history blocks of a bundle, under
@@ -350,8 +431,10 @@ impl<S: StorageBackend> DurableWallet<S> {
         )?;
 
         for frame in frames {
-            if let Frame::Issuance(certificate) = frame {
-                self.ingest_issuance(certificate)?;
+            match frame {
+                Frame::Issuance(certificate) => self.ingest_issuance(certificate)?,
+                Frame::PqIssuance(certificate) => self.ingest_pq_issuance(certificate)?,
+                _ => {}
             }
         }
         // Reserves need a roster; a device without one skips them and
@@ -373,7 +456,10 @@ impl<S: StorageBackend> DurableWallet<S> {
         }
         for frame in frames {
             match frame {
-                Frame::Issuance(_) | Frame::ReserveBlock(_) | Frame::EquivocationBlock(_) => {}
+                Frame::Issuance(_)
+                | Frame::PqIssuance(_)
+                | Frame::ReserveBlock(_)
+                | Frame::EquivocationBlock(_) => {}
                 Frame::Block(block) => {
                     // If the bundle proves the block final, record that
                     // first: a settled block is accepted even where the
@@ -400,4 +486,56 @@ impl<S: StorageBackend> DurableWallet<S> {
             Err(_) => Err(fault(BundleFault::PaymentCount)),
         }
     }
+}
+
+/// The delta bundle for `payment`, the next block of the account whose
+/// blocks are `own` (oldest first, as `ledger` holds them), built from
+/// what `ledger` knows: the account's blocks since its last settled one,
+/// with that one's confirmations; for every payment received in that
+/// span, the SEND with the confirmations that settled it; equivocation
+/// proofs; then the payment. See [`DurableWallet::delta_bundle`].
+///
+/// A device that does not hold the account's key can build it, as long
+/// as its ledger holds the account's chain: this is how a watch-only
+/// wallet sends payments its cold signer signed ([`crate::cold`]).
+pub fn delta_frames(ledger: &crate::Ledger, own: &[Block], payment: &Block) -> Vec<Frame> {
+    let settled = |block: &Block| ledger.settlement_for(&block.hash);
+    let end = own
+        .iter()
+        .position(|block| block.hash == payment.hash)
+        .unwrap_or(own.len());
+    let start = own[..end]
+        .iter()
+        .rposition(|block| settled(block).is_some())
+        .unwrap_or(0);
+
+    let mut frames = Vec::new();
+    let push_with_settlement = |frames: &mut Vec<Frame>, block: &Block| {
+        frames.push(Frame::Block(block.clone()));
+        if let Some(confirmations) = settled(block) {
+            frames.extend(confirmations.iter().cloned().map(Frame::Confirmation));
+        }
+    };
+    if start == 0 {
+        if let Some(certificate) = ledger.pq_issuance_for(&payment.account) {
+            frames.push(Frame::PqIssuance(certificate.clone()));
+        } else if let Some(certificate) = ledger.issuance_for(&payment.account) {
+            frames.push(Frame::Issuance(certificate.clone()));
+        }
+    }
+    for block in &own[start..end] {
+        if let BlockType::Receive { source_hash } = &block.block_type {
+            if let Some(source) = ledger.find_block(source_hash) {
+                push_with_settlement(&mut frames, source);
+            }
+        }
+        push_with_settlement(&mut frames, block);
+    }
+    for proof in ledger.equivocations() {
+        let (first, second) = proof.blocks();
+        frames.push(Frame::EquivocationBlock(first.clone()));
+        frames.push(Frame::EquivocationBlock(second.clone()));
+    }
+    frames.push(Frame::Payment(payment.clone()));
+    frames
 }

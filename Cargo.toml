@@ -100,6 +100,39 @@ strip = true
 opt-level = 0
 debug = true
 
+# SLH-DSA signing hashes millions of times; unoptimised it takes minutes
+# per signature. Optimise it and its hash crates even in test builds,
+# and arxia-crypto, where its generic code is instantiated.
+[profile.dev.package.arxia-crypto]
+opt-level = 3
+
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.digest]
+opt-level = 3
+
+[profile.dev.package.hybrid-array]
+opt-level = 3
+
+[profile.dev.package.ml-dsa]
+opt-level = 3
+
+[profile.dev.package.module-lattice]
+opt-level = 3
+
+[profile.dev.package.shake]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
 [profile.bench]
 inherits = "release"
 debug = true
