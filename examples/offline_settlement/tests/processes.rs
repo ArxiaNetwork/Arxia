@@ -1802,3 +1802,336 @@ fn post_quantum_epochs_make_hybrid_checkpoints_and_cut_off_ed25519_issuance() {
         (36 * ARX).to_string()
     );
 }
+
+#[test]
+fn witnesses_certify_a_batch_of_heads_they_hold_and_a_proof_gives_its_tier() {
+    // A post-quantum genesis epoch with four witnesses of weight 10.
+    // Alice pays Bob; W1-W3 confirm, W4 never sees the payment. A batch
+    // of Alice's head is signed by the witnesses that hold it; more than
+    // two thirds of the weight certifies it.
+    const T0: u32 = 1_800_000_000;
+    let root = tempfile::tempdir().unwrap();
+    let path = |name: &str| root.path().join(name).to_string_lossy().to_string();
+    ok(&["authority-init", "--dir", &path("authority")]);
+    let witnesses: Vec<String> = (1..=4).map(|i| path(&format!("w{i}"))).collect();
+    let mut args: Vec<String> = [
+        "roster-draft",
+        "--out",
+        &path("genesis.cert"),
+        "--network-id",
+        &"ab".repeat(32),
+        "--valid-from",
+        &T0.to_string(),
+        "--overlap",
+        "100",
+        "--expires",
+        &(T0 + 1_000_000).to_string(),
+        "--governance-threshold",
+        "1",
+        "--pq",
+        "yes",
+    ]
+    .map(String::from)
+    .to_vec();
+    let governance = ok(&["governance-key", "--out", &path("gov.key")]);
+    args.extend(["--governance".into(), governance]);
+    for (i, w) in witnesses.iter().enumerate() {
+        let key = ok(&["init", "--data", w]);
+        let pq_file = path(&format!("w{}.pq", i + 1));
+        std::fs::write(&pq_file, ok(&["pq-key", "--data", w])).unwrap();
+        args.extend([
+            "--witness".into(),
+            format!("{key}:10:{:032x}:@{pq_file}", i + 1),
+        ]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let genesis_hash = ok(&args);
+    ok(&[
+        "roster-sign",
+        "--cert",
+        &path("genesis.cert"),
+        "--key",
+        &path("gov.key"),
+    ]);
+    let network = path("network.json");
+    ok(&[
+        "network",
+        "--issuers",
+        &path("authority/issuers.json"),
+        "--genesis",
+        &genesis_hash,
+        "--chain",
+        "roster.chain",
+        "--out",
+        &network,
+    ]);
+    ok(&[
+        "roster-add",
+        "--network",
+        &network,
+        "--in",
+        &path("genesis.cert"),
+    ]);
+
+    let now = T0 + 10;
+    let alice = ok(&["init", "--data", &path("alice")]);
+    let bob = ok(&["init", "--data", &path("bob")]);
+    ok(&[
+        "certify",
+        "--dir",
+        &path("authority"),
+        "--account",
+        &alice,
+        "--amount",
+        &(100 * ARX).to_string(),
+        "--out",
+        &path("alice.cert"),
+    ]);
+    ok_at(
+        now,
+        &[
+            "open",
+            "--data",
+            &path("alice"),
+            "--network",
+            &network,
+            "--certificate",
+            &path("alice.cert"),
+        ],
+    );
+    ok_at(
+        now,
+        &["open", "--data", &path("bob"), "--network", &network],
+    );
+    let bundle = path("pay.bundle");
+    ok_at(
+        now,
+        &[
+            "pay",
+            "--data",
+            &path("alice"),
+            "--network",
+            &network,
+            "--to",
+            &bob,
+            "--amount",
+            &(10 * ARX).to_string(),
+            "--out",
+            &bundle,
+        ],
+    );
+    for (i, w) in witnesses.iter().take(3).enumerate() {
+        ok_at(
+            now,
+            &[
+                "witness",
+                "--data",
+                w,
+                "--network",
+                &network,
+                "--in",
+                &bundle,
+                "--out",
+                &path(&format!("c{i}")),
+            ],
+        );
+    }
+    // `attest` prints the payment's account, position and hash.
+    let line = ok_at(
+        now,
+        &[
+            "attest",
+            "--data",
+            &witnesses[0],
+            "--network",
+            &network,
+            "--in",
+            &bundle,
+            "--synced",
+            &now.to_string(),
+            "--out",
+            &path("att"),
+        ],
+    );
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let (account, position, hash) = (parts[0], parts[1], parts[2]);
+    assert_eq!(account, alice);
+
+    let draft = |leaves_json: String, tag: &str| -> serde_json::Value {
+        let json = path(&format!("{tag}.json"));
+        std::fs::write(&json, leaves_json).unwrap();
+        let printed = ok_at(
+            now,
+            &[
+                "batch-draft",
+                "--network",
+                &network,
+                "--leaves",
+                &json,
+                "--sequence",
+                "1",
+                "--out",
+                &path(&format!("{tag}.header")),
+                "--leaves-out",
+                &path(&format!("{tag}.leaves")),
+            ],
+        );
+        serde_json::from_str(&printed).unwrap()
+    };
+    let leaf = |hash: &str| {
+        format!(r#"[{{"account":"{account}","position":{position},"hash":"{hash}"}}]"#)
+    };
+    let drafted = draft(leaf(hash), "b1");
+    assert_eq!(drafted["leaves"], 1);
+    let sign = |i: usize, tag: &str| -> Output {
+        run_at(
+            now,
+            &[
+                "batch-sign",
+                "--data",
+                &witnesses[i],
+                "--network",
+                &network,
+                "--header",
+                &path(&format!("{tag}.header")),
+                "--leaves",
+                &path(&format!("{tag}.leaves")),
+                "--out",
+                &path(&format!("{tag}.s{i}")),
+            ],
+        )
+    };
+    for i in 0..3 {
+        let output = sign(i, "b1");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            drafted["hash"]
+        );
+    }
+    // W4 never saw the payment, so it does not sign.
+    let output = sign(3, "b1");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("holds no block"));
+
+    let certify_with = |signers: &[usize]| -> Output {
+        let header = path("b1.header");
+        let out = path("b1.cert");
+        let mut args = vec![
+            "batch-certify",
+            "--network",
+            &network,
+            "--header",
+            &header,
+            "--out",
+            &out,
+        ];
+        let files: Vec<String> = signers.iter().map(|i| path(&format!("b1.s{i}"))).collect();
+        for f in &files {
+            args.extend(["--signature", f]);
+        }
+        run_at(now, &args)
+    };
+    let weak = certify_with(&[0, 1]);
+    assert!(!weak.status.success());
+    assert!(String::from_utf8_lossy(&weak.stderr).contains("signed weight 20 of 40"));
+    // The same signature twice counts once.
+    assert!(!certify_with(&[0, 1, 1]).status.success());
+    let certified = certify_with(&[0, 1, 2]);
+    assert!(certified.status.success());
+    let certified: serde_json::Value = serde_json::from_slice(&certified.stdout).unwrap();
+    assert_eq!(certified["signed"], 30);
+    assert_eq!(certified["hash"], drafted["hash"]);
+
+    ok_at(
+        now,
+        &[
+            "batch-proof",
+            "--network",
+            &network,
+            "--certificate",
+            &path("b1.cert"),
+            "--leaves",
+            &path("b1.leaves"),
+            "--account",
+            &alice,
+            "--out",
+            &path("alice.proof"),
+        ],
+    );
+    let verify = |anchored: &str| -> serde_json::Value {
+        let printed = ok_at(
+            now,
+            &[
+                "batch-verify",
+                "--network",
+                &network,
+                "--certificate",
+                &path("b1.cert"),
+                "--proof",
+                &path("alice.proof"),
+                "--anchored",
+                anchored,
+            ],
+        );
+        serde_json::from_str(&printed).unwrap()
+    };
+    assert_eq!(verify("no")["tier"], "Batch");
+    let anchored = verify("yes");
+    assert_eq!(anchored["tier"], "Anchored");
+    assert_eq!(anchored["hash"], hash);
+    assert_eq!(anchored["header"], drafted["hash"]);
+
+    // Alice's own device holds the block the batch names; Bob's holds no block of hers there.
+    let mine = |data: &str| {
+        run_at(
+            now,
+            &[
+                "batch-verify",
+                "--network",
+                &network,
+                "--certificate",
+                &path("b1.cert"),
+                "--proof",
+                &path("alice.proof"),
+                "--data",
+                &path(data),
+            ],
+        )
+    };
+    assert!(mine("alice").status.success());
+    let other = mine("bob");
+    assert!(!other.status.success());
+    assert!(String::from_utf8_lossy(&other.stderr).contains("holds no block"));
+
+    // A proof altered in its block hash does not lead to the root.
+    let mut proof = std::fs::read(path("alice.proof")).unwrap();
+    proof[50] ^= 1;
+    std::fs::write(path("forged.proof"), proof).unwrap();
+    let reason = refused_at(
+        now,
+        &[
+            "batch-verify",
+            "--network",
+            &network,
+            "--certificate",
+            &path("b1.cert"),
+            "--proof",
+            &path("forged.proof"),
+        ],
+    );
+    assert!(
+        reason.contains("does not lead to the batch root"),
+        "{reason}"
+    );
+
+    // A batch naming a block the witnesses do not hold is not signed.
+    draft(leaf(&"00".repeat(32)), "b2");
+    let output = sign(0, "b2");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("different block"));
+}

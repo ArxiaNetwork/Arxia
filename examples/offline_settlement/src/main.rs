@@ -103,6 +103,23 @@
 //! offline_settlement receive  --data DIR --network NET --in BUNDLE --mode isolated
 //! ```
 //!
+//! Batches and anchoring (see `arxia_finality::anchor`): a gateway puts
+//! the latest settled block of each account in a batch, the witnesses
+//! sign its header after checking every leaf against their own ledger,
+//! and a header signed by more than two thirds of the epoch's weight is
+//! a batch certificate. Its header hash is what goes on the external
+//! chain. Leaves are given as JSON `[{"account", "position", "hash"}]`
+//! and passed between devices as 72-byte records.
+//!
+//! ```text
+//! offline_settlement batch-draft   --network NET --leaves LEAVES.json --sequence N [--previous HASH]
+//!                                  [--epoch E] --out HEADER --leaves-out LEAVES
+//! offline_settlement batch-sign    --data WITNESS --network NET --header HEADER --leaves LEAVES --out SIGNATURE
+//! offline_settlement batch-certify --network NET --header HEADER --signature FILE... --out CERTIFICATE
+//! offline_settlement batch-proof   --network NET --certificate CERTIFICATE --leaves LEAVES --account KEY --out PROOF
+//! offline_settlement batch-verify  --network NET --certificate CERTIFICATE --proof PROOF [--anchored yes] [--data DIR]
+//! ```
+//!
 //! Amounts are in micro-ARX.
 //!
 //! If the environment variable `ARXIA_PASSPHRASE_FILE` names a file,
@@ -123,6 +140,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arxia_core::ArxiaError;
 use arxia_crypto::slh_dsa;
+use arxia_finality::anchor;
 use arxia_finality::witness::{receive_final, Witness, WitnessRoster};
 use arxia_lattice::bundle::{decode, encode, Frame};
 use arxia_lattice::cold::{self, ColdAnswer, ColdKind, ColdRequest, Head};
@@ -1566,8 +1584,277 @@ pub fn run(args: &[String]) -> Outcome<()> {
         "watch-bundle" => watch_bundle(&flags),
         "watch-settle" => watch_settle(&flags),
         "watch-show" => watch_show(&flags),
+        "batch-draft" => batch_draft(&flags),
+        "batch-sign" => batch_sign(&flags),
+        "batch-certify" => batch_certify(&flags),
+        "batch-proof" => batch_proof(&flags),
+        "batch-verify" => batch_verify(&flags),
         other => Err(format!("unknown command '{other}'").into()),
     }
+}
+
+fn yes_flag(flags: &Flags, name: &str) -> Outcome<bool> {
+    match flags.optional(name)? {
+        None | Some("no") => Ok(false),
+        Some("yes") => Ok(true),
+        Some(other) => Err(format!("--{name} takes yes or no, not '{other}'").into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct LeafEntry {
+    account: String,
+    position: u64,
+    hash: String,
+}
+
+/// The governed chain of `network`, its network identifier, and the
+/// roster of `epoch` in it.
+fn epoch_roster(network: &Network, epoch: u32) -> Outcome<([u8; 32], WitnessRoster)> {
+    let chain = network
+        .chain()?
+        .ok_or("batches need a governed roster chain")?;
+    let certificate = chain
+        .epoch(epoch)
+        .ok_or_else(|| format!("the chain has no epoch {epoch}"))?;
+    Ok((certificate.body().network, certificate.body().roster()?))
+}
+
+fn read_leaves(path: &str) -> Outcome<Vec<anchor::Leaf>> {
+    let bytes = fs::read(path)?;
+    if bytes.len() % anchor::LEAF_LEN != 0 {
+        return Err("a leaves file holds 72-byte records".into());
+    }
+    Ok(bytes
+        .chunks(anchor::LEAF_LEN)
+        .map(anchor::Leaf::from_bytes)
+        .collect::<Result<_, _>>()?)
+}
+
+fn read_header(path: &str) -> Outcome<anchor::BatchHeader> {
+    Ok(anchor::BatchHeader::from_bytes(&fs::read(path)?)?)
+}
+
+/// Write a batch header for the leaves in `--leaves` (JSON), sorted by
+/// account, and the leaves as records. Prints the header hash, the root
+/// and the leaf count as JSON.
+fn batch_draft(flags: &Flags) -> Outcome<()> {
+    let network = Network::load(flags.one("network")?)?;
+    let epoch = match flags.optional("epoch")? {
+        Some(epoch) => epoch.parse()?,
+        None => network.epoch()?,
+    };
+    let (network_id, _roster) = epoch_roster(&network, epoch)?;
+    let entries: Vec<LeafEntry> = serde_json::from_str(&fs::read_to_string(flags.one("leaves")?)?)?;
+    let mut leaves = entries
+        .iter()
+        .map(|entry| {
+            Ok(anchor::Leaf {
+                account: key_from_hex(&entry.account)?,
+                position: entry.position,
+                block_hash: key_from_hex(&entry.hash)?,
+            })
+        })
+        .collect::<Outcome<Vec<_>>>()?;
+    leaves.sort();
+    let previous = match flags.optional("previous")? {
+        Some(previous) => key_from_hex(previous)?,
+        None => [0u8; 32],
+    };
+    let header = anchor::BatchHeader::new(
+        network_id,
+        epoch,
+        flags.one("sequence")?.parse()?,
+        previous,
+        &leaves,
+        now()?,
+    )?;
+    fs::write(flags.one("out")?, header.to_bytes())?;
+    let records: Vec<u8> = leaves.iter().flat_map(|leaf| leaf.to_bytes()).collect();
+    fs::write(flags.one("leaves-out")?, records)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "hash": hex::encode(header.hash()),
+            "network": hex::encode(header.network),
+            "root": hex::encode(header.root),
+            "leaves": header.leaves,
+            "epoch": header.epoch,
+            "sequence": header.sequence,
+        })
+    );
+    Ok(())
+}
+
+/// A witness signs a batch header, after checking that the leaves give
+/// its root and that its own ledger holds every leaf's block at that
+/// position, with no equivocation proof freezing the account there.
+/// The header must be of the epoch in force, and this device one of its
+/// witnesses. Under a post-quantum epoch the signature is hybrid.
+fn batch_sign(flags: &Flags) -> Outcome<()> {
+    let (wallet, network) = device(flags)?;
+    let header = read_header(flags.one("header")?)?;
+    let leaves = read_leaves(flags.one("leaves")?)?;
+    let current = network.epoch()?;
+    if header.epoch != current {
+        return Err(format!(
+            "the batch is for epoch {}, the epoch in force is {current}",
+            header.epoch
+        )
+        .into());
+    }
+    let (network_id, roster) = epoch_roster(&network, header.epoch)?;
+    if header.network != network_id {
+        return Err(anchor::AnchorError::WrongNetwork.into());
+    }
+    header.check(&leaves)?;
+    let seed = wallet.wallet().seed();
+    let key = SigningKey::from_bytes(&seed);
+    if roster.weight_of(&key.verifying_key().to_bytes()).is_none() {
+        return Err(format!("this device is not a witness of epoch {}", header.epoch).into());
+    }
+    let ledger = wallet.wallet().ledger();
+    for leaf in &leaves {
+        let account = hex::encode(leaf.account);
+        let held = ledger.block_at(&account, leaf.position).ok_or_else(|| {
+            format!(
+                "this witness holds no block of {account} at position {}",
+                leaf.position
+            )
+        })?;
+        if key_from_hex(&held.hash)? != leaf.block_hash {
+            return Err(format!(
+                "this witness holds a different block of {account} at position {}",
+                leaf.position
+            )
+            .into());
+        }
+        if let Some(proof) = ledger.equivocation_for(&account) {
+            if leaf.position >= proof.nonce() {
+                return Err(format!(
+                    "account {account} is frozen from position {} by an equivocation proof",
+                    proof.nonce()
+                )
+                .into());
+            }
+        }
+    }
+    let pq_seed = arxia_lattice::witness::pq_seed(&seed);
+    let signature =
+        anchor::BatchSignature::sign(&key, roster.pq().is_some().then_some(&pq_seed), &header)?;
+    fs::write(flags.one("out")?, signature.to_bytes())?;
+    println!("{}", hex::encode(header.hash()));
+    Ok(())
+}
+
+/// Put witness signatures together into a batch certificate, and check
+/// it under the roster of the header's epoch. Prints the weight as JSON.
+fn batch_certify(flags: &Flags) -> Outcome<()> {
+    let network = Network::load(flags.one("network")?)?;
+    let header = read_header(flags.one("header")?)?;
+    let (network_id, roster) = epoch_roster(&network, header.epoch)?;
+    let mut signatures = Vec::new();
+    for path in flags.all("signature") {
+        let bytes = fs::read(path)?;
+        let (signature, used) = anchor::BatchSignature::read(&bytes)?;
+        if used != bytes.len() {
+            return Err(format!("{path} holds more than one signature").into());
+        }
+        // Keep only what counts, so the certificate carries no dead weight.
+        if signature.verifies(&header, &roster)
+            && !signatures
+                .iter()
+                .any(|held: &anchor::BatchSignature| held.witness == signature.witness)
+        {
+            signatures.push(signature);
+        }
+    }
+    let certificate = anchor::BatchCertificate { header, signatures };
+    let certified = certificate.verify(&network_id, &roster)?;
+    let bytes = certificate.to_bytes();
+    fs::write(flags.one("out")?, &bytes)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "hash": hex::encode(header.hash()),
+            "signed": certified.signed,
+            "total": certified.total,
+            "witnesses": certified.witnesses,
+            "bytes": bytes.len(),
+        })
+    );
+    Ok(())
+}
+
+/// Write the inclusion proof for `--account`'s leaf in a certified batch.
+fn batch_proof(flags: &Flags) -> Outcome<()> {
+    let network = Network::load(flags.one("network")?)?;
+    let certificate = anchor::BatchCertificate::from_bytes(&fs::read(flags.one("certificate")?)?)?;
+    let (network_id, _roster) = epoch_roster(&network, certificate.header.epoch)?;
+    let leaves = read_leaves(flags.one("leaves")?)?;
+    certificate.header.check(&leaves)?;
+    let proof =
+        anchor::InclusionProof::build(&network_id, &leaves, &key_from_hex(flags.one("account")?)?)?;
+    fs::write(flags.one("out")?, proof.to_bytes())?;
+    println!("{}", proof.leaf.position);
+    Ok(())
+}
+
+/// The tier of the block in `--proof`: Batch if the certificate is
+/// signed by more than two thirds of its epoch's weight and the proof
+/// leads to its root, Anchored if `--anchored yes` says the external
+/// chain holds the header hash. Prints JSON; refuses otherwise.
+fn batch_verify(flags: &Flags) -> Outcome<()> {
+    let network = Network::load(flags.one("network")?)?;
+    let certificate = anchor::BatchCertificate::from_bytes(&fs::read(flags.one("certificate")?)?)?;
+    let (network_id, roster) = epoch_roster(&network, certificate.header.epoch)?;
+    let proof = anchor::InclusionProof::from_bytes(&fs::read(flags.one("proof")?)?)?;
+    let tier = anchor::tier(
+        &network_id,
+        &certificate,
+        &proof,
+        &roster,
+        yes_flag(flags, "anchored")?,
+    )?;
+    // With --data, the leaf must be the block this device holds at that position: a certificate
+    // for another block of the account says nothing about this device's own.
+    if flags.optional("data")?.is_some() {
+        let (wallet, _) = device(flags)?;
+        let account = hex::encode(proof.leaf.account);
+        let held = wallet
+            .wallet()
+            .ledger()
+            .block_at(&account, proof.leaf.position)
+            .ok_or_else(|| {
+                format!(
+                    "this device holds no block of {account} at position {}",
+                    proof.leaf.position
+                )
+            })?;
+        if key_from_hex(&held.hash)? != proof.leaf.block_hash {
+            return Err(format!(
+                "the batch names a different block of {account} at position {} than this device holds",
+                proof.leaf.position
+            )
+            .into());
+        }
+    }
+    let certified = certificate.weigh(&roster);
+    println!(
+        "{}",
+        serde_json::json!({
+            "tier": tier.to_string(),
+            "account": hex::encode(proof.leaf.account),
+            "position": proof.leaf.position,
+            "hash": hex::encode(proof.leaf.block_hash),
+            "header": hex::encode(certificate.header.hash()),
+            "sequence": certificate.header.sequence,
+            "epoch": certificate.header.epoch,
+            "signed": certified.signed,
+            "total": certified.total,
+        })
+    );
+    Ok(())
 }
 
 fn main() {
