@@ -70,10 +70,12 @@
 
 use crate::block::{Block, BlockType};
 use crate::equivocation::EquivocationProof;
-use crate::issuance::{IssuanceCertificate, IssuancePolicy};
+use crate::issuance::{IssuanceCertificate, IssuancePolicy, PqIssuanceCertificate};
 use crate::reserve::ReserveCertificate;
 use crate::validation::verify_block;
-use crate::witness::{assess, counted, final_under_chain, WitnessConfirmation, WitnessRoster};
+use crate::witness::{
+    assess, counted, final_under_chain, final_under_pq, WitnessConfirmation, WitnessRoster,
+};
 use alloc::collections::{BTreeMap, BTreeSet};
 #[allow(unused_imports)]
 use alloc::{
@@ -130,6 +132,8 @@ pub struct Ledger {
     issuance: Option<IssuancePolicy>,
     /// Verified certificates, by account.
     certificates: BTreeMap<String, IssuanceCertificate>,
+    /// Verified post-quantum (SLH-DSA) certificates, by account.
+    pq_certificates: BTreeMap<String, PqIssuanceCertificate>,
     /// Accounts that signed two blocks for one position, with the
     /// proof. See [`crate::equivocation`].
     equivocations: BTreeMap<String, EquivocationProof>,
@@ -160,6 +164,7 @@ impl Ledger {
             total_supply: 0,
             issuance: None,
             certificates: BTreeMap::new(),
+            pq_certificates: BTreeMap::new(),
             equivocations: BTreeMap::new(),
             roster: None,
             reserves: BTreeMap::new(),
@@ -581,6 +586,102 @@ impl Ledger {
         Ok(())
     }
 
+    /// Every post-quantum issuance certificate this ledger holds.
+    pub fn pq_issuances(&self) -> impl Iterator<Item = &PqIssuanceCertificate> {
+        self.pq_certificates.values()
+    }
+
+    /// The verified post-quantum certificate held for `account`, if any.
+    pub fn pq_issuance_for(&self, account: &str) -> Option<&PqIssuanceCertificate> {
+        self.pq_certificates.get(account)
+    }
+
+    /// Verify a post-quantum issuance certificate against the issuer set
+    /// of the epoch it names, from this ledger's roster (the epoch in
+    /// force, the previous one, or an earlier one of its chain), and keep
+    /// it. Adding the same certificate again has no effect.
+    ///
+    /// # Errors
+    ///
+    /// - [`IssuanceFault::UnknownEpoch`] if the roster has no
+    ///   post-quantum epoch of that number.
+    /// - [`IssuanceFault::InsufficientSignatures`] if too few of that
+    ///   epoch's issuers signed.
+    /// - [`IssuanceFault::ConflictingCertificate`] if a certificate of
+    ///   either kind with a different amount is already held for the
+    ///   account.
+    pub fn add_pq_issuance(
+        &mut self,
+        certificate: &PqIssuanceCertificate,
+    ) -> Result<(), ArxiaError> {
+        let rules = self
+            .roster
+            .as_ref()
+            .and_then(|roster| roster.pq_of_epoch(certificate.epoch()))
+            .ok_or(ArxiaError::Issuance {
+                fault: IssuanceFault::UnknownEpoch {
+                    epoch: certificate.epoch(),
+                },
+            })?;
+        certificate.verify(&rules.issuers, rules.issuer_threshold)?;
+        let account = certificate.account();
+        let held = self
+            .pq_certificates
+            .get(&account)
+            .map(PqIssuanceCertificate::amount)
+            .or_else(|| {
+                self.certificates
+                    .get(&account)
+                    .map(IssuanceCertificate::amount)
+            });
+        if let Some(amount) = held {
+            if amount != certificate.amount() {
+                return Err(ArxiaError::Issuance {
+                    fault: IssuanceFault::ConflictingCertificate,
+                });
+            }
+            if self.pq_certificates.contains_key(&account) {
+                return Ok(());
+            }
+        }
+        self.pq_certificates.insert(account, certificate.clone());
+        Ok(())
+    }
+
+    /// Whether the post-quantum cutoff lets `block` through: always,
+    /// unless the roster in force has set the cutoff. Then the block's
+    /// account must be **covered**: its chain here starts with an `Open`
+    /// of zero balance or one certified by a post-quantum issuance
+    /// certificate, or one of its blocks is a hybrid checkpoint (settled
+    /// under a post-quantum roster, with both signatures counted).
+    /// `block` itself counts as the start of its chain if this ledger
+    /// holds nothing of the account yet.
+    pub fn covered(&self, block: &Block) -> bool {
+        if !self.roster.as_ref().is_some_and(WitnessRoster::cutoff) {
+            return true;
+        }
+        let chain = self.chains.get(&block.account);
+        let first = chain.and_then(|chain| chain.first()).unwrap_or(block);
+        if let BlockType::Open { initial_balance } = &first.block_type {
+            if *initial_balance == 0 || self.pq_certificates.contains_key(&first.account) {
+                return true;
+            }
+        }
+        self.hybrid_checkpoint(&block.account).is_some()
+    }
+
+    /// The latest block of `account` held here that is a hybrid
+    /// checkpoint: settled, and final under a post-quantum roster of this
+    /// ledger's chain with both signatures of each confirmation counted.
+    pub fn hybrid_checkpoint(&self, account: &str) -> Option<&Block> {
+        let roster = self.roster.as_ref()?;
+        self.chains.get(account)?.iter().rev().find(|block| {
+            self.settlements
+                .get(&block.hash)
+                .is_some_and(|confirmations| final_under_pq(block, confirmations, roster))
+        })
+    }
+
     /// Read-only access to the running total supply (sum of every
     /// accepted Open's `initial_balance`).
     pub fn total_supply(&self) -> u64 {
@@ -667,12 +768,17 @@ impl Ledger {
             // issuers certified this account for this exact amount.
             if self.issuance.is_some() && *initial_balance > 0 {
                 let certified = self
-                    .certificates
+                    .pq_certificates
                     .get(&block.account)
+                    .map(PqIssuanceCertificate::amount)
+                    .or_else(|| {
+                        self.certificates
+                            .get(&block.account)
+                            .map(IssuanceCertificate::amount)
+                    })
                     .ok_or(ArxiaError::Issuance {
                         fault: IssuanceFault::MissingCertificate,
-                    })?
-                    .amount();
+                    })?;
                 if certified != *initial_balance {
                     return Err(ArxiaError::Issuance {
                         fault: IssuanceFault::AmountMismatch {

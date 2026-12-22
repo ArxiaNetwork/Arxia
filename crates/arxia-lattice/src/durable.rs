@@ -61,9 +61,9 @@
 
 use crate::block::Block;
 use crate::equivocation::EquivocationProof;
-use crate::issuance::IssuanceCertificate;
 #[cfg(feature = "std")]
 use crate::issuance::IssuancePolicy;
+use crate::issuance::{IssuanceCertificate, PqIssuanceCertificate};
 use crate::reserve::ReserveCertificate;
 use crate::serialization::{from_compact_bytes, to_compact_bytes};
 use crate::wallet::{Wallet, WalletConfig};
@@ -87,6 +87,7 @@ const ISSUANCE_PREFIX: &[u8] = b"w/i/";
 const EQUIVOCATION_PREFIX: &[u8] = b"w/e/";
 const RESERVE_PREFIX: &[u8] = b"w/r/";
 const SETTLEMENT_PREFIX: &[u8] = b"w/s/";
+const PQ_ISSUANCE_PREFIX: &[u8] = b"w/q/";
 
 /// A [`Wallet`] persisted through a storage backend.
 pub struct DurableWallet<S: StorageBackend> {
@@ -337,8 +338,28 @@ impl<S: StorageBackend> DurableWallet<S> {
                 settlements.push((block.clone(), confirmations));
             }
         }
-        let mut wallet =
-            Wallet::restore_with_config(&seed, config, &issuance, &reserves, &settlements, blocks)?;
+        let pq_issuance = if config.witnesses.is_some() {
+            let mut records: Vec<Vec<u8>> = Vec::new();
+            storage.scan_prefix(PQ_ISSUANCE_PREFIX, &mut |_key, value| {
+                records.push(value.to_vec());
+                true
+            })?;
+            records
+                .iter()
+                .map(|record| PqIssuanceCertificate::from_bytes(record).map_err(|_| undecodable()))
+                .collect::<Result<Vec<_>, ArxiaError>>()?
+        } else {
+            Vec::new()
+        };
+        let mut wallet = Wallet::restore_with_config(
+            &seed,
+            config,
+            &issuance,
+            &pq_issuance,
+            &reserves,
+            &settlements,
+            blocks,
+        )?;
 
         // Proofs are applied after the replay: the blocks an account
         // signed before it was frozen were accepted at the time and
@@ -434,6 +455,44 @@ impl<S: StorageBackend> DurableWallet<S> {
     ) -> Result<Block, ArxiaError> {
         self.ingest_issuance(certificate)?;
         self.open_account(certificate.amount())
+    }
+
+    /// Open the account with the balance a post-quantum certificate
+    /// states. The certificate and the block are durable before the
+    /// block is returned.
+    ///
+    /// # Errors
+    ///
+    /// As [`DurableWallet::ingest_pq_issuance`] and
+    /// [`DurableWallet::open_account`].
+    pub fn open_pq_certified(
+        &mut self,
+        certificate: &PqIssuanceCertificate,
+    ) -> Result<Block, ArxiaError> {
+        self.ingest_pq_issuance(certificate)?;
+        self.open_account(certificate.amount())
+    }
+
+    /// Accept a post-quantum issuance certificate from another device
+    /// and make it durable.
+    ///
+    /// # Errors
+    ///
+    /// As [`Wallet::ingest_pq_issuance`], plus any backend error.
+    pub fn ingest_pq_issuance(
+        &mut self,
+        certificate: &PqIssuanceCertificate,
+    ) -> Result<(), ArxiaError> {
+        self.ready()?;
+        self.wallet.ingest_pq_issuance(certificate)?;
+        let record = certificate.to_bytes();
+        let mut key = PQ_ISSUANCE_PREFIX.to_vec();
+        key.extend_from_slice(&hex::decode(certificate.account()).map_err(ArxiaError::HexDecode)?);
+        if let Err(error) = self.storage.put(&key, &record) {
+            self.reopen_required = true;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Accept an issuance certificate from another device and make it
@@ -579,7 +638,7 @@ impl<S: StorageBackend> DurableWallet<S> {
                 .ledger()
                 .settlement_for(&block.hash)
                 .unwrap_or_default();
-            let entries: Vec<(Vec<u8>, [u8; 128])> = kept
+            let entries: Vec<(Vec<u8>, Vec<u8>)> = kept
                 .iter()
                 .enumerate()
                 .map(|(index, confirmation)| {
@@ -587,7 +646,7 @@ impl<S: StorageBackend> DurableWallet<S> {
                     key.extend_from_slice(&hash);
                     // At most one confirmation per roster witness.
                     key.push(index as u8);
-                    (key, confirmation.to_bytes())
+                    (key, confirmation.to_record())
                 })
                 .collect();
             let batch: Vec<BatchOp<'_>> = entries

@@ -658,6 +658,22 @@ pub enum IssuanceFault {
     /// The bytes do not decode into a certificate.
     #[error("the certificate could not be decoded")]
     Undecodable,
+    /// An Ed25519 issuance certificate offered under a roster epoch
+    /// that has set the post-quantum cutoff.
+    #[error("Ed25519 issuance certificates are refused after the post-quantum cutoff")]
+    Ed25519AfterCutoff,
+    /// After the post-quantum cutoff, a block of an account whose
+    /// balance was issued under Ed25519 and that no hybrid checkpoint
+    /// covers.
+    #[error("this account was issued under Ed25519 and no hybrid checkpoint covers it")]
+    NotCovered,
+    /// A post-quantum issuance certificate names an epoch whose issuer
+    /// set this device does not know.
+    #[error("no issuer set known for epoch {epoch}")]
+    UnknownEpoch {
+        /// The epoch the certificate names.
+        epoch: u32,
+    },
 }
 
 /// The specific fault behind an [`ArxiaError::Storage`].

@@ -24,15 +24,35 @@
 //! when the latest known roster has expired, nothing is final until
 //! governance signs a new one.
 //!
+//! # Post-quantum epochs (version 2)
+//!
+//! A version 2 certificate also gives each witness an **ML-DSA-44 key**
+//! (FIPS 204). Under such an epoch a confirmation counts only if both
+//! its Ed25519 and its ML-DSA signature verify (see
+//! [`crate::witness::WitnessConfirmation`]), so a block settled under it
+//! is a hybrid checkpoint. It also names the network's **issuer keys**,
+//! SLH-DSA keys that sign issuance certificates
+//! ([`crate::issuance::PqIssuanceCertificate`]), and may set the
+//! **cutoff** flag: from that epoch on, Ed25519 issuance certificates are
+//! refused, so an account issued under Ed25519 is accepted only from a
+//! block that a hybrid checkpoint already covers.
+//!
+//! Once a chain has a version 2 certificate, every later one must be
+//! version 2, and once it has set the cutoff, every later one must keep
+//! it: governance can't go back.
+//!
 //! # Encoding
 //!
 //! ```text
 //! body:
-//!   "AXR" (3) | version 1 (1) | signature algorithm 0x03 = SLH-DSA-SHA2-128s (1)
+//!   "AXR" (3) | version 1 or 2 (1) | signature algorithm 0x03 = SLH-DSA-SHA2-128s (1)
 //!   network (32) | epoch u32 | previous body hash (32, zero for genesis)
 //!   valid_from u32 | overlap u32 | expires u32          (Unix seconds)
 //!   governance threshold (1) | governance count (1) | count x public key (32)
-//!   witness count (1) | count x (Ed25519 key (32) | weight u64 | Reticulum identity hash (16))
+//!   witness count (1) | count x (Ed25519 key (32) | weight u64 | Reticulum identity hash (16)
+//!                                [version 2: | ML-DSA-44 key (1312)])
+//!   [version 2: flags (1, bit 0 = cutoff) | issuer threshold (1) | issuer count (1)
+//!               | count x SLH-DSA public key (32)]
 //! certificate:
 //!   body | signature count (1) | count x (signer index (1) | signature (7856))
 //! ```
@@ -46,15 +66,17 @@
 #[allow(unused_imports)]
 use alloc::{vec, vec::Vec};
 
-use crate::witness::WitnessRoster;
+use crate::witness::{PqRules, WitnessRoster};
 use arxia_core::{ArxiaError, WitnessFault};
-use arxia_crypto::slh_dsa;
+use arxia_crypto::{ml_dsa, slh_dsa};
 
 /// SLH-DSA context string of roster certificate signatures.
 pub const ROSTER_CERTIFICATE_DOMAIN: &[u8] = b"arxia-roster-certificate-v1";
 
 const MAGIC: &[u8; 3] = b"AXR";
 const VERSION: u8 = 1;
+const VERSION_PQ: u8 = 2;
+const FLAG_CUTOFF: u8 = 1;
 
 /// Most governance keys a certificate may name.
 pub const MAX_GOVERNANCE: usize = 16;
@@ -81,6 +103,20 @@ pub struct RosterWitness {
     /// node can tell the real witness from an announce that copies its
     /// key.
     pub binding: [u8; BINDING_LEN],
+    /// ML-DSA-44 public key of the witness: present in every witness of
+    /// a version 2 certificate, absent in version 1.
+    pub pq_key: Option<Vec<u8>>,
+}
+
+/// The post-quantum part of a version 2 certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqPolicy {
+    /// From this epoch on, Ed25519 issuance certificates are refused.
+    pub cutoff: bool,
+    /// How many issuer keys must sign an issuance certificate.
+    pub issuer_threshold: u8,
+    /// SLH-DSA public keys of the issuers.
+    pub issuers: Vec<[u8; slh_dsa::PUBLIC_KEY_LEN]>,
 }
 
 /// The signed content of a roster certificate.
@@ -104,6 +140,8 @@ pub struct RosterBody {
     pub governance: Vec<[u8; slh_dsa::PUBLIC_KEY_LEN]>,
     /// The witnesses of this epoch.
     pub witnesses: Vec<RosterWitness>,
+    /// Present in a version 2 (post-quantum) certificate.
+    pub pq: Option<PqPolicy>,
 }
 
 impl RosterBody {
@@ -112,7 +150,11 @@ impl RosterBody {
         let mut out =
             Vec::with_capacity(128 + 32 * self.governance.len() + 56 * self.witnesses.len());
         out.extend_from_slice(MAGIC);
-        out.push(VERSION);
+        out.push(if self.pq.is_some() {
+            VERSION_PQ
+        } else {
+            VERSION
+        });
         out.push(slh_dsa::ALG_SLH_DSA_SHA2_128S);
         out.extend_from_slice(&self.network);
         out.extend_from_slice(&self.epoch.to_be_bytes());
@@ -132,8 +174,29 @@ impl RosterBody {
             out.extend_from_slice(&witness.key);
             out.extend_from_slice(&witness.weight.to_be_bytes());
             out.extend_from_slice(&witness.binding);
+            if let Some(key) = &witness.pq_key {
+                out.extend_from_slice(key);
+            }
+        }
+        if let Some(pq) = &self.pq {
+            out.push(if pq.cutoff { FLAG_CUTOFF } else { 0 });
+            out.push(pq.issuer_threshold);
+            out.push(pq.issuers.len() as u8);
+            for key in &pq.issuers {
+                out.extend_from_slice(key);
+            }
         }
         out
+    }
+
+    /// Whether this is a version 2 (post-quantum) certificate.
+    pub fn is_pq(&self) -> bool {
+        self.pq.is_some()
+    }
+
+    /// Whether this epoch refuses Ed25519 issuance certificates.
+    pub fn cutoff(&self) -> bool {
+        self.pq.as_ref().is_some_and(|pq| pq.cutoff)
     }
 
     /// BLAKE3 hash of the encoded body: the certificate's identity.
@@ -147,13 +210,36 @@ impl RosterBody {
     ///
     /// As [`WitnessRoster::new`].
     pub fn roster(&self) -> Result<WitnessRoster, ArxiaError> {
-        WitnessRoster::new(self.witnesses.iter().map(|w| (w.key, w.weight)).collect())
+        let roster =
+            WitnessRoster::new(self.witnesses.iter().map(|w| (w.key, w.weight)).collect())?;
+        if self.pq.is_none() {
+            return Ok(roster);
+        }
+        let pq = self.pq.as_ref().map(|pq| PqRules {
+            epoch: self.epoch,
+            keys: self
+                .witnesses
+                .iter()
+                .filter_map(|w| w.pq_key.clone().map(|k| (w.key, k)))
+                .collect(),
+            cutoff: pq.cutoff,
+            issuer_threshold: pq.issuer_threshold,
+            issuers: pq.issuers.clone(),
+        });
+        Ok(match pq {
+            Some(pq) => roster.with_pq(pq),
+            None => roster,
+        })
     }
 
     /// Check the fields on their own: a governance set of 1 to
     /// [`MAX_GOVERNANCE`] distinct keys with a threshold between 1 and
     /// its size, 1 to 255 witnesses that form a valid roster, and an
-    /// expiry after the start.
+    /// expiry after the start. In version 2, every witness has an
+    /// ML-DSA-44 key of the right length, the keys are distinct, and the
+    /// issuer set is up to [`MAX_GOVERNANCE`] distinct keys with a
+    /// threshold between 1 and its size (or empty with threshold 0: no
+    /// issuance). In version 1, no witness has one.
     ///
     /// # Errors
     ///
@@ -173,6 +259,37 @@ impl RosterBody {
         for (i, key) in self.governance.iter().enumerate() {
             if self.governance[..i].contains(key) {
                 return Err(malformed());
+            }
+        }
+        match &self.pq {
+            None => {
+                if self.witnesses.iter().any(|w| w.pq_key.is_some()) {
+                    return Err(malformed());
+                }
+            }
+            Some(pq) => {
+                for (i, witness) in self.witnesses.iter().enumerate() {
+                    let Some(key) = &witness.pq_key else {
+                        return Err(malformed());
+                    };
+                    if key.len() != ml_dsa::PUBLIC_KEY_LEN
+                        || self.witnesses[..i]
+                            .iter()
+                            .any(|w| w.pq_key.as_ref() == Some(key))
+                    {
+                        return Err(malformed());
+                    }
+                }
+                let count = pq.issuers.len();
+                let threshold = usize::from(pq.issuer_threshold);
+                if count > MAX_GOVERNANCE || (count == 0) != (threshold == 0) || threshold > count {
+                    return Err(malformed());
+                }
+                for (i, key) in pq.issuers.iter().enumerate() {
+                    if pq.issuers[..i].contains(key) {
+                        return Err(malformed());
+                    }
+                }
             }
         }
         self.roster().map(|_| ())
@@ -325,7 +442,13 @@ impl RosterCertificate {
     /// decode exactly, or any error of [`RosterBody::check`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArxiaError> {
         let mut r = Reader { bytes };
-        if r.take(3)? != MAGIC || r.u8()? != VERSION || r.u8()? != slh_dsa::ALG_SLH_DSA_SHA2_128S {
+        if r.take(3)? != MAGIC {
+            return Err(malformed());
+        }
+        let version = r.u8()?;
+        if (version != VERSION && version != VERSION_PQ)
+            || r.u8()? != slh_dsa::ALG_SLH_DSA_SHA2_128S
+        {
             return Err(malformed());
         }
         let network = r.array()?;
@@ -347,8 +470,32 @@ impl RosterCertificate {
                 key: r.array()?,
                 weight: r.u64()?,
                 binding: r.array()?,
+                pq_key: if version == VERSION_PQ {
+                    Some(r.take(ml_dsa::PUBLIC_KEY_LEN)?.to_vec())
+                } else {
+                    None
+                },
             });
         }
+        let pq = if version == VERSION_PQ {
+            let flags = r.u8()?;
+            if flags & !FLAG_CUTOFF != 0 {
+                return Err(malformed());
+            }
+            let issuer_threshold = r.u8()?;
+            let issuer_count = r.u8()?;
+            let mut issuers = Vec::new();
+            for _ in 0..issuer_count {
+                issuers.push(r.array()?);
+            }
+            Some(PqPolicy {
+                cutoff: flags & FLAG_CUTOFF != 0,
+                issuer_threshold,
+                issuers,
+            })
+        } else {
+            None
+        };
         let body = RosterBody {
             network,
             epoch,
@@ -359,6 +506,7 @@ impl RosterCertificate {
             governance_threshold,
             governance,
             witnesses,
+            pq,
         };
         body.check()?;
         let signature_count = r.u8()?;
@@ -413,8 +561,9 @@ impl RosterChain {
     /// # Errors
     ///
     /// [`WitnessFault::ChainBroken`] if it is for another network, is not
-    /// the next epoch, names another previous hash, or starts no later
-    /// than the last; [`WitnessFault::CertificateSignatures`] if the last
+    /// the next epoch, names another previous hash, starts no later
+    /// than the last, or goes back from version 2 to version 1 or drops
+    /// the cutoff; [`WitnessFault::CertificateSignatures`] if the last
     /// certificate's governance set did not sign it well enough.
     pub fn append(&mut self, next: RosterCertificate) -> Result<(), ArxiaError> {
         let last = self.latest().body();
@@ -423,6 +572,8 @@ impl RosterChain {
             || Some(body.epoch) != last.epoch.checked_add(1)
             || body.previous != last.hash()
             || body.valid_from <= last.valid_from
+            || (last.is_pq() && !body.is_pq())
+            || (last.cutoff() && !body.cutoff())
         {
             return Err(fault(WitnessFault::ChainBroken));
         }
@@ -457,6 +608,11 @@ impl RosterChain {
     /// [`WitnessFault::RosterNotYetValid`] before genesis starts.
     pub fn current_at(&self, now: u32) -> Result<&RosterCertificate, ArxiaError> {
         Ok(&self.certificates[self.index_at(now)?])
+    }
+
+    /// The certificate of `epoch`, if the chain has it.
+    pub fn epoch(&self, epoch: u32) -> Option<&RosterCertificate> {
+        self.certificates.iter().find(|c| c.body().epoch == epoch)
     }
 
     /// When the overlap window of the epoch in force at `now` ends, if it
@@ -574,9 +730,213 @@ mod tests {
                     key: witness_key(*i).verifying_key().to_bytes(),
                     weight: 10,
                     binding: [*i; 16],
+                    pq_key: None,
                 })
                 .collect(),
+            pq: None,
         }
+    }
+
+    fn witness_pq_seed(i: u8) -> [u8; ml_dsa::SEED_LEN] {
+        crate::witness::pq_seed(&[i; 32])
+    }
+
+    /// `body`, as a version 2 certificate: ML-DSA keys for its witnesses,
+    /// issuers 4 and 5 (both must sign), and the cutoff if asked.
+    fn pq_body(
+        epoch: u32,
+        previous: [u8; 32],
+        valid_from: u32,
+        witnesses: &[u8],
+        cutoff: bool,
+    ) -> RosterBody {
+        let mut body = body(epoch, previous, valid_from, witnesses);
+        for (w, i) in body.witnesses.iter_mut().zip(witnesses) {
+            w.pq_key = Some(ml_dsa::public_key(&witness_pq_seed(*i)));
+        }
+        body.pq = Some(PqPolicy {
+            cutoff,
+            issuer_threshold: 2,
+            issuers: vec![gov(4).1, gov(5).1],
+        });
+        body
+    }
+
+    fn block() -> Block {
+        crate::chain::AccountChain::from_seed(&[50; 32])
+            .open(100, &mut crate::chain::VectorClock::new())
+            .unwrap()
+    }
+
+    fn hybrid(witnesses: &[u8], block: &Block) -> Vec<WitnessConfirmation> {
+        witnesses
+            .iter()
+            .map(|i| {
+                WitnessConfirmation::sign_hybrid(&witness_key(*i), &witness_pq_seed(*i), block)
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// Epoch 1 (version 1, W11-14), epoch 2 (version 2, same witnesses)
+    /// from 2000, and epoch 3 (version 2 with the cutoff) from 3000.
+    fn pq_chain() -> RosterChain {
+        let genesis = signed(body(1, [0; 32], 1000, &[11, 12, 13, 14]), &[1, 2]);
+        let hash = genesis.body().hash();
+        let mut chain = RosterChain::new(&hash, genesis).unwrap();
+        let second = signed(pq_body(2, hash, 2000, &[11, 12, 13, 14], false), &[1, 2]);
+        let second_hash = second.body().hash();
+        chain.append(second).unwrap();
+        chain
+            .append(signed(
+                pq_body(3, second_hash, 3000, &[11, 12, 13, 14], true),
+                &[1, 2],
+            ))
+            .unwrap();
+        chain
+    }
+
+    #[test]
+    fn a_post_quantum_certificate_round_trips() {
+        let cert = signed(
+            pq_body(2, [3; 32], 2000, &[11, 12, 13, 14, 15], true),
+            &[1, 2],
+        );
+        let bytes = cert.to_bytes();
+        assert_eq!(
+            bytes.len(),
+            87 + 3 * 32
+                + 1
+                + 5 * (56 + ml_dsa::PUBLIC_KEY_LEN)
+                + 3
+                + 2 * 32
+                + 1
+                + 2 * (1 + slh_dsa::SIGNATURE_LEN)
+        );
+        let again = RosterCertificate::from_bytes(&bytes).unwrap();
+        assert_eq!(again, cert);
+        assert!(again.body().is_pq() && again.body().cutoff());
+        let roster = again.body().roster().unwrap();
+        assert_eq!(roster.pq().unwrap().keys.len(), 5);
+        assert!(roster.cutoff());
+        // A version 2 body without an ML-DSA key for every witness, or a
+        // version 1 body with one, is malformed.
+        let mut missing = pq_body(2, [3; 32], 2000, &[11, 12], false);
+        missing.witnesses[1].pq_key = None;
+        assert!(RosterCertificate::new(missing).is_err());
+        let mut extra = body(2, [3; 32], 2000, &[11, 12]);
+        extra.witnesses[0].pq_key = Some(ml_dsa::public_key(&witness_pq_seed(11)));
+        assert!(RosterCertificate::new(extra).is_err());
+        let mut short = pq_body(2, [3; 32], 2000, &[11, 12], false);
+        short.witnesses[0].pq_key = Some(vec![0; 100]);
+        assert!(RosterCertificate::new(short).is_err());
+    }
+
+    #[test]
+    fn a_chain_cannot_go_back_from_post_quantum_or_drop_the_cutoff() {
+        let chain = pq_chain();
+        let last = chain.latest().body().hash();
+        let mut downgrade = chain.clone();
+        assert!(matches!(
+            downgrade.append(signed(body(4, last, 4000, &[11, 12, 13, 14]), &[1, 2])),
+            Err(ArxiaError::Witness {
+                fault: WitnessFault::ChainBroken
+            })
+        ));
+        let mut uncut = chain.clone();
+        assert!(matches!(
+            uncut.append(signed(
+                pq_body(4, last, 4000, &[11, 12, 13, 14], false),
+                &[1, 2]
+            )),
+            Err(ArxiaError::Witness {
+                fault: WitnessFault::ChainBroken
+            })
+        ));
+        let mut fine = chain;
+        fine.append(signed(
+            pq_body(4, last, 4000, &[11, 12, 13, 14], true),
+            &[1, 2],
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn under_a_post_quantum_epoch_only_hybrid_confirmations_count() {
+        let chain = pq_chain();
+        let block = block();
+        let ed_only: Vec<WitnessConfirmation> = [11u8, 12, 13]
+            .iter()
+            .map(|i| WitnessConfirmation::sign(&witness_key(*i), &block).unwrap())
+            .collect();
+        let both = hybrid(&[11, 12, 13], &block);
+        let final_at = |confirmations: &[WitnessConfirmation], now| {
+            assess(&block, confirmations, &chain.roster_at(now).unwrap())
+                .unwrap()
+                .is_final()
+        };
+        // Epoch 1: Ed25519 suffices, and a hybrid confirmation counts too.
+        assert!(final_at(&ed_only, 1500));
+        assert!(final_at(&both, 1500));
+        // Epoch 2, during its overlap: epoch 1 still counts Ed25519 only.
+        assert!(final_at(&ed_only, 2050));
+        // After the overlap: Ed25519 alone no longer counts.
+        assert!(!final_at(&ed_only, 2500));
+        assert!(final_at(&both, 2500));
+        // An ML-DSA half that does not verify, or that a different key
+        // made, does not count.
+        let mut forged = both.clone();
+        let mut signature = forged[0].pq_signature().unwrap().to_vec();
+        signature[10] ^= 1;
+        forged[0] = forged[0].clone().with_pq_signature(signature);
+        assert!(!final_at(&forged, 2500));
+        let swapped =
+            WitnessConfirmation::sign_hybrid(&witness_key(11), &witness_pq_seed(12), &block)
+                .unwrap();
+        let mut wrong_key = both.clone();
+        wrong_key[0] = swapped;
+        assert!(!final_at(&wrong_key, 2500));
+        // A hybrid checkpoint: final under a post-quantum roster.
+        let roster = chain.roster_at(3500).unwrap();
+        assert!(crate::witness::final_under_pq(&block, &both, &roster));
+        assert!(!crate::witness::final_under_pq(&block, &ed_only, &roster));
+        assert!(roster.cutoff());
+        assert!(!chain.roster_at(2500).unwrap().cutoff());
+    }
+
+    #[test]
+    fn hybrid_confirmations_round_trip_in_chunked_frames() {
+        use crate::bundle::{decode, encode, Frame, MAX_FRAME_LEN};
+        let block = block();
+        let both = hybrid(&[11, 12], &block);
+        let bytes = encode(&[
+            Frame::Confirmation(both[0].clone()),
+            Frame::Confirmation(both[1].clone()),
+        ])
+        .unwrap();
+        // 130-byte Ed25519 frame, then 2,484 bytes in 11 chunks of 3-byte headers.
+        assert_eq!(bytes.len(), 2 * (130 + 2484 + 11 * 3));
+        let mut at = 0;
+        while at < bytes.len() {
+            let length = usize::from(bytes[at + 1]);
+            assert!(length + 2 <= MAX_FRAME_LEN);
+            at += length + 2;
+        }
+        let frames = decode(&bytes).unwrap();
+        assert_eq!(frames.len(), 2);
+        for (frame, original) in frames.iter().zip(&both) {
+            let Frame::Confirmation(confirmation) = frame else {
+                panic!("not a confirmation");
+            };
+            assert_eq!(confirmation, original);
+        }
+        // Chunks that belong to another confirmation are refused.
+        let one = encode(&[Frame::Confirmation(both[0].clone())]).unwrap();
+        let mut mixed = encode(&[Frame::Confirmation(both[1].clone().without_pq())]).unwrap();
+        mixed.extend_from_slice(&one[130..]);
+        assert!(decode(&mixed).is_err());
+        // A run of chunks on its own is refused.
+        assert!(decode(&one[130..]).is_err());
     }
 
     fn signed(body: RosterBody, signers: &[u8]) -> RosterCertificate {

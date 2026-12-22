@@ -28,7 +28,7 @@ pub use block::{Block, BlockType};
 pub use chain::{AccountChain, VectorClock};
 pub use durable::DurableWallet;
 pub use equivocation::EquivocationProof;
-pub use issuance::{IssuanceCertificate, IssuancePolicy};
+pub use issuance::{IssuanceCertificate, IssuancePolicy, PqIssuanceCertificate};
 pub use ledger::Ledger;
 pub use reserve::ReserveCertificate;
 pub use roster::{RosterBody, RosterCertificate, RosterChain, RosterWitness};

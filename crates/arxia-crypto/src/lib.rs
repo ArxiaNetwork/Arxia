@@ -19,6 +19,7 @@ pub mod blake3_hash;
 pub mod chacha20;
 pub mod ed25519;
 pub mod kdf;
+pub mod ml_dsa;
 pub mod sealed;
 pub mod slh_dsa;
 pub mod slip39;

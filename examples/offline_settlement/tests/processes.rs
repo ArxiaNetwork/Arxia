@@ -1427,3 +1427,378 @@ fn a_payment_signed_on_a_cold_signer_settles_and_the_signer_keeps_its_high_water
         "{screen}"
     );
 }
+
+#[test]
+fn post_quantum_epochs_make_hybrid_checkpoints_and_cut_off_ed25519_issuance() {
+    // Epoch 1 is Ed25519 only. Epoch 2 gives the four witnesses ML-DSA
+    // keys, so confirmations become hybrid, and names two SLH-DSA issuer
+    // keys. Epoch 3 sets the cutoff: Ed25519 issuance is refused, and an
+    // account issued under Ed25519 pays only if a hybrid checkpoint
+    // covers it.
+    const T0: u32 = 1_800_000_000;
+    let root = tempfile::tempdir().unwrap();
+    let path = |name: &str| root.path().join(name).to_string_lossy().to_string();
+    ok(&["authority-init", "--dir", &path("authority")]);
+    let witnesses: Vec<String> = (1..=4).map(|i| path(&format!("w{i}"))).collect();
+    let keys: Vec<String> = witnesses
+        .iter()
+        .map(|w| ok(&["init", "--data", w]))
+        .collect();
+    for (i, w) in witnesses.iter().enumerate() {
+        let pq = ok(&["pq-key", "--data", w]);
+        assert_eq!(pq.len(), 2 * 1312);
+        std::fs::write(path(&format!("w{}.pq", i + 1)), pq).unwrap();
+    }
+    let governance: Vec<String> = (0..3)
+        .map(|i| ok(&["governance-key", "--out", &path(&format!("gov{i}.key"))]))
+        .collect();
+    let issuers: Vec<String> = (0..2)
+        .map(|i| ok(&["governance-key", "--out", &path(&format!("issuer{i}.key"))]))
+        .collect();
+
+    let draft = |out: &str, start: u32, after: Option<&str>, pq: bool, cutoff: bool| -> String {
+        let start = start.to_string();
+        let expires = (T0 + 1_000_000).to_string();
+        let mut args: Vec<String> = vec!["roster-draft".into(), "--out".into(), out.into()];
+        match after {
+            Some(network) => args.extend(["--after".into(), network.into()]),
+            None => args.extend(["--network-id".into(), "cd".repeat(32)]),
+        }
+        args.extend(
+            [
+                "--valid-from",
+                &start,
+                "--overlap",
+                "100",
+                "--expires",
+                &expires,
+                "--governance-threshold",
+                "2",
+            ]
+            .map(String::from),
+        );
+        for key in &governance {
+            args.extend(["--governance".into(), key.clone()]);
+        }
+        for (i, key) in keys.iter().enumerate() {
+            let mut entry = format!("{key}:10:{:032x}", i + 1);
+            if pq {
+                entry.push_str(&format!(":@{}", path(&format!("w{}.pq", i + 1))));
+            }
+            args.extend(["--witness".into(), entry]);
+        }
+        if pq {
+            args.extend([
+                "--pq".into(),
+                "yes".into(),
+                "--issuer-threshold".into(),
+                "2".into(),
+            ]);
+            for key in &issuers {
+                args.extend(["--issuer".into(), key.clone()]);
+            }
+            if cutoff {
+                args.extend(["--cutoff".into(), "yes".into()]);
+            }
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        ok(&args)
+    };
+    let sign = |cert: &str, after: Option<&str>| {
+        for i in [0, 1] {
+            let key = path(&format!("gov{i}.key"));
+            let mut args = vec!["roster-sign", "--cert", cert, "--key", &key];
+            if let Some(network) = after {
+                args.extend(["--after", network]);
+            }
+            ok(&args);
+        }
+    };
+
+    let genesis = path("epoch1.cert");
+    let genesis_hash = draft(&genesis, T0, None, false, false);
+    sign(&genesis, None);
+    let network = path("network.json");
+    ok(&[
+        "network",
+        "--issuers",
+        &path("authority/issuers.json"),
+        "--genesis",
+        &genesis_hash,
+        "--chain",
+        "roster.chain",
+        "--out",
+        &network,
+    ]);
+    ok(&["roster-add", "--network", &network, "--in", &genesis]);
+
+    let device = |name: &str| ok(&["init", "--data", &path(name)]);
+    let certify = |account: &str, amount: u64, out: &str| {
+        ok(&[
+            "certify",
+            "--dir",
+            &path("authority"),
+            "--account",
+            account,
+            "--amount",
+            &(amount * ARX).to_string(),
+            "--out",
+            &path(out),
+        ]);
+        path(out)
+    };
+    let open = |now: u32, name: &str, certificate: Option<&str>| -> Output {
+        let data = path(name);
+        let mut args = vec!["open", "--data", &data, "--network", &network];
+        if let Some(certificate) = certificate {
+            args.extend(["--certificate", certificate]);
+        }
+        run_at(now, &args)
+    };
+    let at1 = T0 + 10;
+    let (alice, bob, dave, eve) = (
+        device("alice"),
+        device("bob"),
+        device("dave"),
+        device("eve"),
+    );
+    // Alice and Eve are issued under Ed25519, in epoch 1.
+    for (name, account, amount) in [("alice", &alice, 100), ("eve", &eve, 50)] {
+        let certificate = certify(account, amount, &format!("{name}.cert"));
+        assert!(open(at1, name, Some(&certificate)).status.success());
+    }
+    for name in ["bob", "dave"] {
+        assert!(open(at1, name, None).status.success());
+    }
+
+    let pay = |now: u32, from: &str, to: &str, amount: u64, out: &str| {
+        let out = path(out);
+        ok_at(
+            now,
+            &[
+                "pay",
+                "--data",
+                &path(from),
+                "--network",
+                &network,
+                "--to",
+                to,
+                "--amount",
+                &(amount * ARX).to_string(),
+                "--out",
+                &out,
+                "--bundle",
+                "delta",
+            ],
+        );
+        out
+    };
+    let confirm_one = |now: u32, bundle: &str, i: usize, out: &str| -> Output {
+        run_at(
+            now,
+            &[
+                "witness",
+                "--data",
+                &witnesses[i],
+                "--network",
+                &network,
+                "--in",
+                bundle,
+                "--out",
+                out,
+            ],
+        )
+    };
+    let confirm = |now: u32, bundle: &str, tag: &str| -> Vec<String> {
+        (0..3)
+            .map(|i| {
+                let out = path(&format!("{tag}.c{i}"));
+                let output = confirm_one(now, bundle, i, &out);
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                out
+            })
+            .collect()
+    };
+    let with = |command: &str, data: &str, bundle: &str, files: &[String]| -> Vec<String> {
+        let mut args: Vec<String> = [
+            command,
+            "--data",
+            &path(data),
+            "--network",
+            &network,
+            "--in",
+            bundle,
+        ]
+        .map(String::from)
+        .to_vec();
+        for f in files {
+            args.extend(["--confirmation".into(), f.clone()]);
+        }
+        args
+    };
+    let run_ok = |now: u32, args: Vec<String>| {
+        ok_at(now, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let run_refused = |now: u32, args: Vec<String>| {
+        refused_at(now, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+
+    // Epoch 1: an Ed25519 confirmation is one 130-byte frame.
+    let first = pay(at1, "alice", &bob, 10, "to-bob-1");
+    let confirmations = confirm(at1, &first, "e1");
+    assert_eq!(std::fs::metadata(&confirmations[0]).unwrap().len(), 130);
+    run_ok(at1, with("receive", "bob", &first, &confirmations));
+    run_ok(at1, with("settle", "alice", &first, &confirmations));
+    // Eve settles one payment too, under Ed25519 only: the witnesses
+    // hold her account and its Ed25519 certificate.
+    let eve_first = pay(at1, "eve", &bob, 1, "eve-1");
+    let confirmations = confirm(at1, &eve_first, "eve1");
+    run_ok(at1, with("receive", "bob", &eve_first, &confirmations));
+    run_ok(at1, with("settle", "eve", &eve_first, &confirmations));
+
+    // Epoch 2: post-quantum, no cutoff yet.
+    let second = path("epoch2.cert");
+    draft(&second, T0 + 1000, Some(&network), true, false);
+    sign(&second, Some(&network));
+    ok(&["roster-add", "--network", &network, "--in", &second]);
+    let at2 = T0 + 1200;
+    let shown: serde_json::Value =
+        serde_json::from_str(&ok_at(at2, &["roster-show", "--network", &network])).unwrap();
+    assert_eq!(
+        (shown["epoch"].as_u64(), shown["pq"].as_bool()),
+        (Some(2), Some(true))
+    );
+    assert_eq!(shown["cutoff"], false);
+
+    // Confirmations are hybrid now: the Ed25519 frame, then the ML-DSA
+    // half in 11 chunks, every frame within one radio packet.
+    let second_payment = pay(at2, "alice", &bob, 5, "to-bob-2");
+    let hybrid = confirm(at2, &second_payment, "e2");
+    assert_eq!(
+        std::fs::metadata(&hybrid[0]).unwrap().len(),
+        130 + 2484 + 11 * 3
+    );
+    // Their Ed25519 halves alone are not enough under epoch 2.
+    let halves: Vec<String> = hybrid
+        .iter()
+        .map(|file| {
+            let half = format!("{file}.ed");
+            std::fs::write(&half, &std::fs::read(file).unwrap()[..130]).unwrap();
+            half
+        })
+        .collect();
+    let reason = run_refused(at2, with("receive", "bob", &second_payment, &halves));
+    assert!(reason.contains("not final"), "{reason}");
+    run_ok(at2, with("receive", "bob", &second_payment, &hybrid));
+    // Alice's settled payment is now a hybrid checkpoint of her account.
+    run_ok(at2, with("settle", "alice", &second_payment, &hybrid));
+
+    // A post-quantum issuance certificate, signed by both issuers of
+    // epoch 2. One signature is not enough.
+    let grace = device("grace");
+    let pq_certificate = path("grace.pqcert");
+    let issuer_key = |i: usize| path(&format!("issuer{i}.key"));
+    let pq_certify = |keys: &[String]| -> Output {
+        let amount = (40 * ARX).to_string();
+        let mut args = vec![
+            "pq-certify",
+            "--network",
+            &network,
+            "--epoch",
+            "2",
+            "--account",
+            &grace,
+            "--amount",
+            &amount,
+            "--out",
+            &pq_certificate,
+        ];
+        for key in keys {
+            args.extend(["--key", key]);
+        }
+        run_at(at2, &args)
+    };
+    let output = pq_certify(&[issuer_key(0)]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("1 valid issuer signatures, 2 required")
+    );
+    let output = pq_certify(&[issuer_key(0), issuer_key(1)]);
+    assert!(output.status.success());
+    assert_eq!(std::fs::metadata(&pq_certificate).unwrap().len(), 15_764);
+
+    // Epoch 3: the cutoff.
+    let third = path("epoch3.cert");
+    draft(&third, T0 + 2000, Some(&network), true, true);
+    sign(&third, Some(&network));
+    ok(&["roster-add", "--network", &network, "--in", &third]);
+    let at3 = T0 + 2200;
+    let shown: serde_json::Value =
+        serde_json::from_str(&ok_at(at3, &["roster-show", "--network", &network])).unwrap();
+    assert_eq!(
+        (shown["epoch"].as_u64(), shown["cutoff"].as_bool()),
+        (Some(3), Some(true))
+    );
+
+    // Alice was issued under Ed25519, but a hybrid checkpoint covers her
+    // account: she still pays, starting from that checkpoint.
+    let to_dave = pay(at3, "alice", &dave, 7, "to-dave");
+    let confirmations = confirm(at3, &to_dave, "e3");
+    run_ok(at3, with("receive", "dave", &to_dave, &confirmations));
+
+    // Eve was issued under Ed25519 and settled only under Ed25519: no
+    // hybrid checkpoint covers her, so no witness confirms her payment,
+    // though every witness holds her account.
+    let from_eve = pay(at3, "eve", &dave, 3, "from-eve");
+    for i in 0..4 {
+        let output = confirm_one(at3, &from_eve, i, &path(&format!("eve.c{i}")));
+        assert!(!output.status.success());
+        let reason = String::from_utf8_lossy(&output.stderr).to_string();
+        // W4 never saw Eve's account, and her Ed25519 checkpoint no
+        // longer counts as a starting point: it can't place her block.
+        if i < 3 {
+            assert!(
+                reason.contains("issued under Ed25519 and no hybrid checkpoint covers it"),
+                "W{}: {reason}",
+                i + 1
+            );
+        }
+    }
+
+    // A new Ed25519 issuance certificate is refused.
+    let frank = device("frank");
+    let late = certify(&frank, 20, "frank.cert");
+    let output = open(at3, "frank", Some(&late));
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("refused after the post-quantum cutoff")
+    );
+
+    // A post-quantum one is accepted, travels in chunks with the first
+    // payment, and the witnesses confirm that payment.
+    assert!(open(at3, "grace", Some(&pq_certificate)).status.success());
+    let from_grace = pay(at3, "grace", &dave, 4, "from-grace");
+    assert!(std::fs::metadata(&from_grace).unwrap().len() > 15_764);
+    let confirmations = confirm(at3, &from_grace, "e4");
+    run_ok(at3, with("receive", "dave", &from_grace, &confirmations));
+    assert_eq!(
+        ok_at(
+            at3,
+            &["balance", "--data", &path("dave"), "--network", &network]
+        ),
+        (11 * ARX).to_string()
+    );
+    // Devices reopen with the post-quantum certificate and hybrid
+    // settlements in storage.
+    assert_eq!(
+        ok_at(
+            at3,
+            &["balance", "--data", &path("grace"), "--network", &network]
+        ),
+        (36 * ARX).to_string()
+    );
+}

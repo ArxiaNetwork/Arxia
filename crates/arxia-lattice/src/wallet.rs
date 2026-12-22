@@ -44,12 +44,12 @@ use alloc::{
 use crate::block::Block;
 use crate::chain::{AccountChain, VectorClock};
 use crate::equivocation::EquivocationProof;
-use crate::issuance::{IssuanceCertificate, IssuancePolicy};
+use crate::issuance::{IssuanceCertificate, IssuancePolicy, PqIssuanceCertificate};
 use crate::ledger::Ledger;
 use crate::reserve::ReserveCertificate;
 use crate::validation::verify_block;
 use crate::witness::{WitnessConfirmation, WitnessRoster};
-use arxia_core::ArxiaError;
+use arxia_core::{ArxiaError, IssuanceFault};
 
 /// What a wallet's ledger is configured with. Both parts are optional;
 /// the default has neither.
@@ -164,6 +164,7 @@ impl Wallet {
         seed: &[u8; 32],
         config: WalletConfig,
         issuance: &[IssuanceCertificate],
+        pq_issuance: &[PqIssuanceCertificate],
         reserves: &[ReserveCertificate],
         settlements: &[(Block, Vec<WitnessConfirmation>)],
         blocks: impl IntoIterator<Item = Block>,
@@ -171,6 +172,9 @@ impl Wallet {
         let mut ledger = config.ledger();
         for certificate in issuance {
             ledger.add_issuance(certificate)?;
+        }
+        for certificate in pq_issuance {
+            ledger.add_pq_issuance(certificate)?;
         }
         // Reserves and settlements come from this device's own storage:
         // each must be final under the roster now or under an earlier
@@ -310,8 +314,52 @@ impl Wallet {
     /// # Errors
     ///
     /// Any error of [`Ledger::add_issuance`].
+    ///
+    /// After the post-quantum cutoff, a certificate this ledger does not
+    /// already hold is refused with [`IssuanceFault::Ed25519AfterCutoff`].
     pub fn ingest_issuance(&mut self, certificate: &IssuanceCertificate) -> Result<(), ArxiaError> {
+        let held = self
+            .ledger
+            .issuance_for(&certificate.account())
+            .is_some_and(|held| held == certificate);
+        if !held
+            && self
+                .ledger
+                .witness_roster()
+                .is_some_and(crate::witness::WitnessRoster::cutoff)
+        {
+            return Err(ArxiaError::Issuance {
+                fault: IssuanceFault::Ed25519AfterCutoff,
+            });
+        }
         self.ledger.add_issuance(certificate)
+    }
+
+    /// Accept a post-quantum issuance certificate from another device.
+    /// See [`Ledger::add_pq_issuance`].
+    ///
+    /// # Errors
+    ///
+    /// Any error of [`Ledger::add_pq_issuance`].
+    pub fn ingest_pq_issuance(
+        &mut self,
+        certificate: &PqIssuanceCertificate,
+    ) -> Result<(), ArxiaError> {
+        self.ledger.add_pq_issuance(certificate)
+    }
+
+    /// Open this wallet's account with the balance a post-quantum
+    /// issuance certificate grants it.
+    ///
+    /// # Errors
+    ///
+    /// Any error of [`Ledger::add_pq_issuance`] or of opening the account.
+    pub fn open_with_pq_issuance(
+        &mut self,
+        certificate: &PqIssuanceCertificate,
+    ) -> Result<Block, ArxiaError> {
+        self.ledger.add_pq_issuance(certificate)?;
+        self.open(certificate.amount())
     }
 
     /// The certificate of this wallet's own account, to hand over

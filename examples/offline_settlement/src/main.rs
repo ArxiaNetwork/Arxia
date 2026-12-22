@@ -54,6 +54,21 @@
 //! offline_settlement roster-export  --network NET [--since EPOCH] --out CHAIN
 //! ```
 //!
+//! Post-quantum epochs (stage B, see `arxia_lattice::roster`): a roster
+//! certificate drafted with `--pq yes` gives each witness an ML-DSA-44
+//! key (`pq-key` prints a witness's), so confirmations under it are
+//! hybrid; it names SLH-DSA issuer keys (made with `governance-key`)
+//! that sign post-quantum issuance certificates; `--cutoff yes` refuses
+//! Ed25519 issuance from that epoch on.
+//!
+//! ```text
+//! offline_settlement pq-key       --data WITNESS
+//! offline_settlement roster-draft ... --pq yes --witness KEY:WEIGHT:IDENTITY:MLDSAKEY_HEX_OR_@FILE...
+//!                                 [--issuer-threshold T --issuer PUBKEY...] [--cutoff yes]
+//! offline_settlement pq-certify   --network NET --epoch E --account KEY --amount N --key ISSUERKEY... --out CERT
+//! offline_settlement open         --data DIR --network NET --certificate CERT   (either kind)
+//! ```
+//!
 //! Finality is then judged under the roster in force at the time of
 //! the command, with the previous epoch's roster also counting during
 //! the new epoch's overlap window. `ARXIA_NOW` (Unix seconds) replaces
@@ -112,11 +127,11 @@ use arxia_finality::witness::{receive_final, Witness, WitnessRoster};
 use arxia_lattice::bundle::{decode, encode, Frame};
 use arxia_lattice::cold::{self, ColdAnswer, ColdKind, ColdRequest, Head};
 use arxia_lattice::durable::KdfParams;
-use arxia_lattice::roster::{RosterBody, RosterCertificate, RosterChain, RosterWitness};
+use arxia_lattice::roster::{PqPolicy, RosterBody, RosterCertificate, RosterChain, RosterWitness};
 use arxia_lattice::witness::WitnessConfirmation;
 use arxia_lattice::{
     BlockType, DurableWallet, EquivocationProof, IssuanceCertificate, IssuancePolicy,
-    ReserveCertificate, WalletConfig,
+    PqIssuanceCertificate, ReserveCertificate, WalletConfig,
 };
 use arxia_storage_redb::RedbStorage;
 use ed25519_dalek::{Signer, SigningKey};
@@ -462,8 +477,12 @@ fn open(flags: &Flags) -> Outcome<()> {
     let (mut wallet, _network) = device(flags)?;
     match flags.optional("certificate")? {
         Some(path) => {
-            let certificate = IssuanceCertificate::from_bytes(&fs::read(path)?)?;
-            wallet.open_certified(&certificate)?;
+            let bytes = fs::read(path)?;
+            if bytes.starts_with(b"AXI") {
+                wallet.open_pq_certified(&PqIssuanceCertificate::from_bytes(&bytes)?)?;
+            } else {
+                wallet.open_certified(&IssuanceCertificate::from_bytes(&bytes)?)?;
+            }
         }
         None => {
             wallet.open_account(0)?;
@@ -825,13 +844,55 @@ fn roster_draft(flags: &Flags) -> Outcome<()> {
         .into_iter()
         .map(slh_public_from_hex)
         .collect::<Outcome<Vec<_>>>()?;
+    let yes = |name: &str| -> Outcome<bool> {
+        match flags.optional(name)? {
+            None | Some("no") => Ok(false),
+            Some("yes") => Ok(true),
+            Some(other) => Err(format!("--{name} takes yes or no, not '{other}'").into()),
+        }
+    };
+    let pq = yes("pq")?;
+    let pq_policy = if pq {
+        let issuers = flags
+            .all("issuer")
+            .into_iter()
+            .map(slh_public_from_hex)
+            .collect::<Outcome<Vec<_>>>()?;
+        Some(PqPolicy {
+            cutoff: yes("cutoff")?,
+            issuer_threshold: flags
+                .optional("issuer-threshold")?
+                .map(str::parse)
+                .transpose()?
+                .unwrap_or(0),
+            issuers,
+        })
+    } else {
+        if yes("cutoff")? || !flags.all("issuer").is_empty() {
+            return Err("--issuer and --cutoff need --pq yes".into());
+        }
+        None
+    };
     let witnesses = flags
         .all("witness")
         .into_iter()
         .map(|entry| {
             let parts: Vec<&str> = entry.split(':').collect();
-            let [key, weight, identity] = parts.as_slice() else {
-                return Err("--witness takes KEY:WEIGHT:IDENTITY".into());
+            let (key, weight, identity, pq_key) = match (pq, parts.as_slice()) {
+                (false, [key, weight, identity]) => (key, weight, identity, None),
+                (true, [key, weight, identity, pq_key]) => {
+                    let text = match pq_key.strip_prefix('@') {
+                        Some(path) => fs::read_to_string(path)?,
+                        None => pq_key.to_string(),
+                    };
+                    (key, weight, identity, Some(hex::decode(text.trim())?))
+                }
+                (false, _) => return Err("--witness takes KEY:WEIGHT:IDENTITY".into()),
+                (true, _) => {
+                    return Err(
+                        "with --pq yes, --witness takes KEY:WEIGHT:IDENTITY:MLDSAKEY".into(),
+                    )
+                }
             };
             let binding = hex::decode(identity)?;
             Ok(RosterWitness {
@@ -839,6 +900,7 @@ fn roster_draft(flags: &Flags) -> Outcome<()> {
                 weight: weight.parse()?,
                 binding: <[u8; 16]>::try_from(binding.as_slice())
                     .map_err(|_| "a Reticulum identity hash is 16 bytes of hex")?,
+                pq_key,
             })
         })
         .collect::<Outcome<Vec<_>>>()?;
@@ -852,6 +914,7 @@ fn roster_draft(flags: &Flags) -> Outcome<()> {
         governance_threshold: flags.one("governance-threshold")?.parse()?,
         governance,
         witnesses,
+        pq: pq_policy,
     };
     let hash = body.hash();
     let certificate = RosterCertificate::new(body)?;
@@ -1023,10 +1086,51 @@ fn roster_show(flags: &Flags) -> Outcome<()> {
                 "overlap_until": overlap_until,
                 "next_valid_from": chain.certificates().get(position + 1).map(|c| c.body().valid_from),
                 "index": index,
+                "pq": body.is_pq(),
+                "cutoff": body.cutoff(),
+                "issuers": body.pq.as_ref().map(|pq| pq.issuers.iter().map(hex::encode).collect::<Vec<_>>()),
+                "issuer_threshold": body.pq.as_ref().map(|pq| pq.issuer_threshold),
             })
         }
     };
     println!("{}", serde_json::to_string(&out)?);
+    Ok(())
+}
+
+/// Print this witness's ML-DSA-44 public key (hex), to be named in a
+/// post-quantum roster certificate. It is derived from the device's
+/// seed, so there is no second secret to keep.
+fn pq_key(flags: &Flags) -> Outcome<()> {
+    let wallet = open_wallet(flags.one("data")?, WalletConfig::default(), None)?;
+    let seed = arxia_lattice::witness::pq_seed(&wallet.wallet().seed());
+    println!("{}", hex::encode(arxia_crypto::ml_dsa::public_key(&seed)));
+    Ok(())
+}
+
+/// Make a post-quantum issuance certificate for `--account` and
+/// `--amount`, signed by the SLH-DSA issuer keys in the `--key` files,
+/// which must belong to the issuer set of `--epoch` in the network's
+/// chain. Checked against that set before it is written.
+fn pq_certify(flags: &Flags) -> Outcome<()> {
+    let network = Network::load(flags.one("network")?)?;
+    let chain = network.chain()?.ok_or("this network has a fixed roster")?;
+    let epoch: u32 = flags.one("epoch")?.parse()?;
+    let certificate = chain
+        .epoch(epoch)
+        .ok_or_else(|| format!("the chain has no epoch {epoch}"))?;
+    let pq = certificate
+        .body()
+        .pq
+        .as_ref()
+        .ok_or_else(|| format!("epoch {epoch} is not a post-quantum epoch"))?;
+    let mut issuance = PqIssuanceCertificate::new(flags.one("account")?, flags.amount()?, epoch)?;
+    for path in flags.all("key") {
+        issuance.sign(&pq.issuers, &read_governance_key(path)?)?;
+    }
+    issuance.verify(&pq.issuers, pq.issuer_threshold)?;
+    let bytes = issuance.to_bytes();
+    fs::write(flags.one("out")?, &bytes)?;
+    println!("{} bytes", bytes.len());
     Ok(())
 }
 
@@ -1453,6 +1557,8 @@ pub fn run(args: &[String]) -> Outcome<()> {
         "roster-add" => roster_add(&flags),
         "roster-export" => roster_export(&flags),
         "roster-show" => roster_show(&flags),
+        "pq-key" => pq_key(&flags),
+        "pq-certify" => pq_certify(&flags),
         "cold-init" => cold_init(&flags),
         "cold-signer" => cold_signer(&flags),
         "watch-request" => watch_request(&flags),

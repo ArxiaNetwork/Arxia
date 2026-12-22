@@ -121,6 +121,18 @@ opt-level = 3
 [profile.dev.package.hybrid-array]
 opt-level = 3
 
+[profile.dev.package.ml-dsa]
+opt-level = 3
+
+[profile.dev.package.module-lattice]
+opt-level = 3
+
+[profile.dev.package.shake]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
 [profile.bench]
 inherits = "release"
 debug = true
